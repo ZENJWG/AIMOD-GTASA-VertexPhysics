@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -144,7 +145,6 @@ namespace
         float grow = 0.0f;
     };
 
-    std::vector<Obstacle> g_obstacles;
 
     // ---- 逐三角面碰撞 ----
     struct WorldTriangle
@@ -170,7 +170,78 @@ namespace
         int ownCol = 0;
     };
 
-    std::vector<WorldTriangle> g_triangles;
+
+    // ---- 实体胶囊（人物骨胶囊）----
+    struct CapsuleObstacle
+    {
+        float ax, ay, az;
+        float bx, by, bz;
+        float radius;
+        float vx, vy, vz;
+        int   modelId;
+    };
+
+    struct OwnTopPlate
+    {
+        bool  active = false;
+        float minX = 0.0f, minY = 0.0f, maxX = 0.0f, maxY = 0.0f;
+        float topZ = 0.0f;
+        float band = 0.8f;      // 低于顶面多少以内算"压在物件上"
+    };
+}
+
+// ============================================================
+// 碰撞上下文（2026-12-11：多线程步进）
+//
+// 以前"本次 Collect 的结果"全是文件级全局变量：同一时刻只能有一个 rig
+// 持有碰撞数据，所以步进只能串行。现在每个 rig 有自己的上下文：
+//   主线程：Bind(ctx) -> Collect(...) -> BuildTriangleGrid()
+//   工作线程：Bind(ctx) -> StepGeometryPhysics(...)（CollidePoint 只读它）
+// 没 Bind 时用默认上下文（地图实例、旧调用路径行为不变）。
+//
+// 留在全局、只在主线程碰的：胶囊注册表、配置、建筑统计、owner 信息。
+// ============================================================
+struct WorldCollisionContext
+{
+    std::vector<Obstacle>      obstacles;
+    std::vector<WorldTriangle> triangles;
+    std::vector<CapsuleObstacle> capsules;   // 本次 Collect 的（已按距离筛）
+
+    std::unordered_map<uint32_t, std::vector<int>> triCells;
+    std::vector<int> triWide;
+    std::vector<int> triAllIdx;
+    bool             triGridValid = false;
+
+    bool  haveGround = false;
+    float groundZ = 0.0f;
+    std::map<int, float> groundCache;   // 逐粒子地面采样缓存（0.25 m 网格）
+    int   groundLiftRejected = 0;       // 地面抬升量过大被拒绝的次数（诊断）
+
+    OwnTopPlate ownTopPlate;
+    float ownColSkin = 0.04f;
+    bool  ownColSweep = true;
+    int   ownerObstacleCount = 0;       // 本次收集里来自 owner 自己的障碍数（诊断）
+
+    // 最近一次命中（CollidePoint 写，GeometryPhysics 读）
+    bool  lastHit = false;
+    RwV3d lastImpulse = { 0.0f, 0.0f, 0.0f };
+    int   hitKind = 0;
+    int   hitModel = -1;
+    float hitDepth = 0.0f;
+};
+
+namespace
+{
+    WorldCollisionContext g_defaultContext;
+    thread_local WorldCollisionContext* t_boundContext = nullptr;
+
+    // 工作线程调用游戏函数（目前只有 FindGroundZFor3DCoord）时互斥
+    std::mutex g_gameQueryMutex;
+
+    inline WorldCollisionContext& C()
+    {
+        return t_boundContext ? *t_boundContext : g_defaultContext;
+    }
 
     // ------------------------------------------------------------
     // 三角面空间网格（2026-11-23 07:5x）
@@ -186,10 +257,6 @@ namespace
     constexpr float kTriCellPad  = 0.06f;    // >= 最大 margin
     constexpr int   kTriMaxWide  = 8;        // wide 面超过这个数就退回线性扫描
 
-    std::unordered_map<uint32_t, std::vector<int>> g_triCells;
-    std::vector<int> g_triWide;
-    std::vector<int> g_triAllIdx;
-    bool             g_triGridValid = false;
 
     inline uint32_t CellKey(int ix, int iy, int iz)
     {
@@ -201,21 +268,21 @@ namespace
     // 建索引（收集完三角形之后、Step 之前调用一次）
     void BuildTriangleGrid()
     {
-        g_triCells.clear();
-        g_triWide.clear();
-        g_triAllIdx.clear();
-        g_triGridValid = false;
+        C().triCells.clear();
+        C().triWide.clear();
+        C().triAllIdx.clear();
+        C().triGridValid = false;
 
-        const int n = static_cast<int>(g_triangles.size());
+        const int n = static_cast<int>(C().triangles.size());
 
         if (n == 0) return;
 
-        g_triAllIdx.resize(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i) g_triAllIdx[static_cast<size_t>(i)] = i;
+        C().triAllIdx.resize(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) C().triAllIdx[static_cast<size_t>(i)] = i;
 
         for (int i = 0; i < n; ++i)
         {
-            const WorldTriangle& t = g_triangles[static_cast<size_t>(i)];
+            const WorldTriangle& t = C().triangles[static_cast<size_t>(i)];
 
             const int x0 = static_cast<int>(std::floor((t.minX - kTriCellPad) / kTriCellSize));
             const int x1 = static_cast<int>(std::floor((t.maxX + kTriCellPad) / kTriCellSize));
@@ -232,9 +299,9 @@ namespace
 
             if (nx * ny * nz > 27)
             {
-                g_triWide.push_back(i);
+                C().triWide.push_back(i);
 
-                if (static_cast<int>(g_triWide.size()) > kTriMaxWide)
+                if (static_cast<int>(C().triWide.size()) > kTriMaxWide)
                     return;          // 大面太多：不建网格，退回线性扫描
                 continue;
             }
@@ -242,54 +309,41 @@ namespace
             for (int ix = x0; ix <= x1; ++ix)
                 for (int iy = y0; iy <= y1; ++iy)
                     for (int iz = z0; iz <= z1; ++iz)
-                        g_triCells[CellKey(ix, iy, iz)].push_back(i);
+                        C().triCells[CellKey(ix, iy, iz)].push_back(i);
         }
 
         // 大面追加到每一格（数量 <= kTriMaxWide，代价可接受）
-        if (!g_triWide.empty())
+        if (!C().triWide.empty())
         {
-            for (auto& kv : g_triCells)
-                kv.second.insert(kv.second.end(), g_triWide.begin(), g_triWide.end());
+            for (auto& kv : C().triCells)
+                kv.second.insert(kv.second.end(), C().triWide.begin(), C().triWide.end());
         }
 
-        g_triGridValid = true;
+        C().triGridValid = true;
     }
 
-    bool  g_haveGround = false;
-    int   g_groundLiftRejected = 0;   // 地面抬升量过大被拒绝的次数（诊断）
 
     // 诊断：最近一次命中的来源
-    int   g_hitKind = 0;
-    int   g_hitModel = -1;
-    float g_hitDepth = 0.0f;
 
     // 被模拟的实体自己（必须排除，否则它自己的 col model 会把头发顶开）
     CEntity* g_ownerEntity = nullptr;
 bool     g_includeOwner = false;
-int      g_ownerObstacleCount = 0;   // 本次收集里来自 owner 自己的障碍数（诊断）
 
 // ---- 实体胶囊（人物骨胶囊）注册表 ----
-struct CapsuleObstacle
+
+struct EntityCapsuleSet
 {
-    float ax, ay, az;
-    float bx, by, bz;
-    float radius;
-    float vx, vy, vz;
-    int   modelId;
+    std::vector<CapsuleObstacle> caps;
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f, r = 0.0f;   // 整组包围球（Collect 粗筛用）
 };
 
-std::map<CEntity*, std::vector<CapsuleObstacle>> g_entityCapsules;
-std::vector<CapsuleObstacle> g_capsules;      // 本次 Collect 的（已按距离筛）
+std::unordered_map<CEntity*, EntityCapsuleSet> g_entityCapsules;
 std::map<CEntity*, int> g_capsuleStamp;       // 存活戳：多久没更新就丢
 int g_collectCounter = 0;
 constexpr int kCapsuleStaleCollects = 90;
-    float g_groundZ = 0.0f;
-    bool  g_lastHit = false;
-    RwV3d g_lastImpulse = { 0.0f, 0.0f, 0.0f };
 
     // 逐粒子地面采样缓存（0.25 m 网格）：披风很长时要采很多点，
     // 同一格内复用同一次查询
-    std::map<int, float> g_groundCache;
 
     float GroundZAt(float x, float y, float z)
     {
@@ -297,16 +351,24 @@ constexpr int kCapsuleStaleCollects = 90;
         const int qy = static_cast<int>(std::floor(y * 4.0f));
         const int key = (qx << 16) ^ (qy & 0xFFFF);
 
-        auto it = g_groundCache.find(key);
-        if (it != g_groundCache.end()) return it->second;
+        auto it = C().groundCache.find(key);
+        if (it != C().groundCache.end()) return it->second;
 
         bool ok = false;
         CEntity* hit = nullptr;
 
-        const float gz = CWorld::FindGroundZFor3DCoord(x, y, z, &ok, &hit);
-        const float result = ok ? gz : g_groundZ;
+        // 游戏的世界查询用全局扫描码（CWorld::ms_nCurrentScanCode）去重，
+        // 不能并发调用。步进在工作线程里跑时，主线程正阻塞等待，游戏不会同时改世界；
+        // 这里只需要让工作线程之间串行（地面查询有 0.25m 缓存，争用很少）。
+        float gz = 0.0f;
+        {
+            std::lock_guard<std::mutex> lock(g_gameQueryMutex);
+            gz = CWorld::FindGroundZFor3DCoord(x, y, z, &ok, &hit);
+        }
 
-        g_groundCache[key] = result;
+        const float result = ok ? gz : C().groundZ;
+
+        C().groundCache[key] = result;
         return result;
     }
 
@@ -333,26 +395,18 @@ constexpr int kCapsuleStaleCollects = 90;
     // 且低于顶面（在 band 以内），就抬到顶面之上。
     // 只向上推（不往下、不往侧面），所以不会把挂在上面的布掀飞、也不抖。
     // ------------------------------------------------------------
-    struct OwnTopPlate
-    {
-        bool  active = false;
-        float minX = 0.0f, minY = 0.0f, maxX = 0.0f, maxY = 0.0f;
-        float topZ = 0.0f;
-        float band = 0.8f;      // 低于顶面多少以内算"压在物件上"
-    };
 
-    OwnTopPlate g_ownTopPlate;
 
     void SetOwnTopPlate(float minX, float minY, float maxX, float maxY,
                         float topZ, float band)
     {
-        g_ownTopPlate.active = true;
-        g_ownTopPlate.minX = minX;
-        g_ownTopPlate.minY = minY;
-        g_ownTopPlate.maxX = maxX;
-        g_ownTopPlate.maxY = maxY;
-        g_ownTopPlate.topZ = topZ;
-        g_ownTopPlate.band = (band > 0.05f) ? band : 0.05f;
+        C().ownTopPlate.active = true;
+        C().ownTopPlate.minX = minX;
+        C().ownTopPlate.minY = minY;
+        C().ownTopPlate.maxX = maxX;
+        C().ownTopPlate.maxY = maxY;
+        C().ownTopPlate.topZ = topZ;
+        C().ownTopPlate.band = (band > 0.05f) ? band : 0.05f;
     }
     // ------------------------------------------------------------
     // 各类碰撞体的 margin（2026-11-23 13:3x，都是 ini 可调）
@@ -392,7 +446,6 @@ constexpr int kCapsuleStaleCollects = 90;
     // 2026-11-23 08:2x：不再固定 4cm，而是按布料网格分辨率自适应
     // （EntityPhysics 每帧用 clamp(0.45×平均边长, 4cm, 12cm) 设置）。
     // 原因：skin 比布料网格间距薄时，布会从三角形缝隙里漏过去。
-    float g_ownColSkin = 0.04f;
 
     // 载具"渲染网格"碰撞开关（2026-11-23 12:5x，ini: carmesh）
     // SA 的载具 col model 只有盒+球，没有三角面 ⇒ 想精细只能读渲染网格。
@@ -404,14 +457,13 @@ constexpr int kCapsuleStaleCollects = 90;
     float g_carMargin = 0.02f;
 
     // 扫掠（穿越）检测总开关（ini: clothsweep）
-    bool  g_ownColSweep = true;
 
     // 局部空间盒子 + 实体基
     void AddBoxLocal(const Basis& basis, float lminx, float lminy, float lminz,
                      float lmaxx, float lmaxy, float lmaxz,
                      float vx, float vy, float vz, int shallowOnly, int modelId)
     {
-        if (static_cast<int>(g_obstacles.size()) >= g_maxObstacles) return;
+        if (static_cast<int>(C().obstacles.size()) >= g_maxObstacles) return;
 
         if (lmaxx - lminx <= 0.001f ||
             lmaxy - lminy <= 0.001f ||
@@ -428,7 +480,7 @@ constexpr int kCapsuleStaleCollects = 90;
         o.shallowOnly = shallowOnly;
         o.modelId = modelId;
 
-        g_obstacles.push_back(o);
+        C().obstacles.push_back(o);
     }
 
     // 老接口：世界轴对齐盒子（basis 只有平移，局部=世界-pos）
@@ -451,7 +503,7 @@ constexpr int kCapsuleStaleCollects = 90;
     void AddSphereWorld(float cx, float cy, float cz, float radius,
                         float vx, float vy, float vz, int shallowOnly, int modelId)
     {
-        if (static_cast<int>(g_obstacles.size()) >= g_maxObstacles) return;
+        if (static_cast<int>(C().obstacles.size()) >= g_maxObstacles) return;
         if (radius <= 0.001f) return;
 
         Obstacle o;
@@ -464,7 +516,7 @@ constexpr int kCapsuleStaleCollects = 90;
         o.shallowOnly = shallowOnly;
         o.modelId = modelId;
 
-        g_obstacles.push_back(o);
+        C().obstacles.push_back(o);
     }
 
     void AddSphere(const CVector& pos, const CSphere& sphere, float vx, float vy, float vz)
@@ -571,7 +623,7 @@ constexpr int kCapsuleStaleCollects = 90;
 
         for (int t = 0; t < triCount; ++t)
         {
-            if (static_cast<int>(g_triangles.size()) >= g_trianglesCap) break;
+            if (static_cast<int>(C().triangles.size()) >= g_trianglesCap) break;
 
             const CColTriangle& tri = data->m_pTriangles[t];
             const unsigned short idx[3] = { tri.m_nVertA, tri.m_nVertB, tri.m_nVertC };
@@ -646,13 +698,14 @@ constexpr int kCapsuleStaleCollects = 90;
             wt.ownCol = ownCol;
             wt.skin   = extraSkin;
 
-            g_triangles.push_back(wt);
+            C().triangles.push_back(wt);
         }
     }
 
-    void AddEntity(CEntity* entity, const RwV3d& center, float radius)
+    void AddEntity(CEntity* entity, const RwV3d& center, float radius,
+                   float velX, float velY, float velZ)
     {
-        if (!entity || static_cast<int>(g_obstacles.size()) >= g_maxObstacles) return;
+        if (!entity || static_cast<int>(C().obstacles.size()) >= g_maxObstacles) return;
 
         // 按实体指针判断"自己"：
         //   人物(ped) 必须排除 —— 身体由骨胶囊代表，否则会自己顶自己；
@@ -672,7 +725,7 @@ constexpr int kCapsuleStaleCollects = 90;
         if (isOwner)
         {
             if (!g_includeOwner) return;
-            ++g_ownerObstacleCount;
+            ++C().ownerObstacleCount;
         }
 
         CColModel* col = entity->GetColModel();
@@ -680,22 +733,10 @@ constexpr int kCapsuleStaleCollects = 90;
 
         const CVector& pos = entity->GetPosition();
 
-        // 该实体本帧位移 -> 速度（接触时把速度传给布料，让它被"扫开"）
-        static std::map<CEntity*, CVector> s_prevPos;
-
-        float velX = 0.0f, velY = 0.0f, velZ = 0.0f;
-
-        auto prevIt = s_prevPos.find(entity);
-
-        if (prevIt != s_prevPos.end())
-        {
-            velX = pos.x - prevIt->second.x;
-            velY = pos.y - prevIt->second.y;
-            velZ = pos.z - prevIt->second.z;
-        }
-
-        if (s_prevPos.size() > 4096) s_prevPos.clear();
-        s_prevPos[entity] = pos;
+        // 该实体本帧位移 -> 速度（接触时把速度传给布料，让它被"扫开"）。
+        // 2026-12-11：以前这里用"上一次 Collect 时的位置"算速度 —— 一帧里有多个 rig
+        // 时，只有第一个 rig 看得到真实速度，后面的全是 0。现在由
+        // WorldCollision_BeginFrame 每帧算一次（velX/Y/Z 参数）。
 
         const float dx = pos.x - center.x;
         const float dy = pos.y - center.y;
@@ -726,7 +767,7 @@ constexpr int kCapsuleStaleCollects = 90;
         // 人物 col 球/盒**保留**（2026-11-23 14:2x 按用户要求改回）：
         // 之前试过"人物只用骨胶囊"，结果角色和布料的碰撞反馈变弱了。
         // 现在两者都生效：粗 col 给"整块推开"，骨胶囊给"贴身人形"。
-        const size_t obStart = g_obstacles.size();
+        const size_t obStart = C().obstacles.size();
 
         if (data)
         {
@@ -805,7 +846,7 @@ constexpr int kCapsuleStaleCollects = 90;
                 o.maxY - o.minY > 0.001f &&
                 o.maxZ - o.minZ > 0.001f)
             {
-                g_obstacles.push_back(o);
+                C().obstacles.push_back(o);
             }
         }
 
@@ -818,10 +859,10 @@ constexpr int kCapsuleStaleCollects = 90;
         else if (entity->m_nType == ENTITY_TYPE_OBJECT)
             growAmount = g_objectMargin;
 
-        if (growAmount > 0.0f && g_obstacles.size() > obStart)
+        if (growAmount > 0.0f && C().obstacles.size() > obStart)
         {
-            for (size_t k = obStart; k < g_obstacles.size(); ++k)
-                g_obstacles[k].grow = growAmount;
+            for (size_t k = obStart; k < C().obstacles.size(); ++k)
+                C().obstacles[k].grow = growAmount;
         }
 
         // ------------------------------------------------------------
@@ -842,7 +883,7 @@ constexpr int kCapsuleStaleCollects = 90;
             //   用完就停，并且**不动**全局 g_trianglesCap。
             constexpr int kVehicleMeshTris = 600;
 
-            const int before  = static_cast<int>(g_triangles.size());
+            const int before  = static_cast<int>(C().triangles.size());
             const int capSave = g_trianglesCap;
 
             g_trianglesCap = before + kVehicleMeshTris;
@@ -1011,11 +1052,11 @@ constexpr int kCapsuleStaleCollects = 90;
                     const Basis basis = GetEntityBasis(b);
                     const int modelId = static_cast<int>(b->m_nModelIndex);
 
-                    const size_t obStart = g_obstacles.size();
+                    const size_t obStart = C().obstacles.size();
 
                     for (int i = 0; i < data->m_nNumSpheres; ++i)
                     {
-                        if (static_cast<int>(g_obstacles.size()) >= g_maxObstacles) break;
+                        if (static_cast<int>(C().obstacles.size()) >= g_maxObstacles) break;
 
                         const CSphere& s = data->m_pSpheres[i];
                         if (s.m_fRadius <= 0.01f) continue;
@@ -1029,7 +1070,7 @@ constexpr int kCapsuleStaleCollects = 90;
 
                     for (int i = 0; i < data->m_nNumBoxes; ++i)
                     {
-                        if (static_cast<int>(g_obstacles.size()) >= g_maxObstacles) break;
+                        if (static_cast<int>(C().obstacles.size()) >= g_maxObstacles) break;
 
                         const CBox& b2 = data->m_pBoxes[i];
 
@@ -1043,23 +1084,23 @@ constexpr int kCapsuleStaleCollects = 90;
                                     0.0f, 0.0f, 0.0f, 0, modelId);
                     }
 
-                    if (g_buildingMargin > 0.0f && g_obstacles.size() > obStart)
+                    if (g_buildingMargin > 0.0f && C().obstacles.size() > obStart)
                     {
-                        for (size_t k = obStart; k < g_obstacles.size(); ++k)
-                            g_obstacles[k].grow = g_buildingMargin;
+                        for (size_t k = obStart; k < C().obstacles.size(); ++k)
+                            C().obstacles[k].grow = g_buildingMargin;
                     }
 
                     // 深穿透保护（ini: buildingboxshallow，默认 1）。
                     // 楼梯/走廊的 col 常常是**一整块大盒子**；布料陷进去十几厘米时，
                     // "往最近的面推出"会选到上/侧面 → 披风被莫名甩向上方或一侧。
                     // 开启后，深于 kShallowDepth 的穿透直接忽略（交给三角面挡）。
-                    if (g_buildingBoxShallow && g_obstacles.size() > obStart)
+                    if (g_buildingBoxShallow && C().obstacles.size() > obStart)
                     {
-                        for (size_t k = obStart; k < g_obstacles.size(); ++k)
-                            g_obstacles[k].shallowOnly = 1;
+                        for (size_t k = obStart; k < C().obstacles.size(); ++k)
+                            C().obstacles[k].shallowOnly = 1;
                     }
 
-                    dObs += static_cast<int>(g_obstacles.size() - obStart);
+                    dObs += static_cast<int>(C().obstacles.size() - obStart);
 
                     // ---- 三角面（墙、楼梯、屋檐、栏杆）----
                     //
@@ -1069,14 +1110,14 @@ constexpr int kCapsuleStaleCollects = 90;
                     // 墙是连续曲面，需要把附近 ~4.5m 内的面都拿进来才连成一片。
                     const float bldTriRadius = radius + 2.0f;
 
-                    const int trisBefore = static_cast<int>(g_triangles.size());
+                    const int trisBefore = static_cast<int>(C().triangles.size());
 
                     if (data->m_nNumTriangles > 0 && triBudget > 0 &&
                         data->m_pTriangles && data->m_pVertices)
                     {
                         static const float kColScale = 1.0f / 128.0f;
 
-                        const int before  = static_cast<int>(g_triangles.size());
+                        const int before  = static_cast<int>(C().triangles.size());
                         const int capSave = g_trianglesCap;
 
                         const int perBuilding = std::min(g_buildingTrisPer, triBudget);
@@ -1087,7 +1128,7 @@ constexpr int kCapsuleStaleCollects = 90;
                                      0.0f, 0.0f, 0.0f, &basis, 1, &kColScale,
                                      g_buildingMargin);
 
-                        const int added = static_cast<int>(g_triangles.size()) - before;
+                        const int added = static_cast<int>(C().triangles.size()) - before;
                         triBudget -= added;
                         dTris += added;
                         trisThis = added;
@@ -1109,9 +1150,9 @@ constexpr int kCapsuleStaleCollects = 90;
                         float tmin[3] = { 1e9f, 1e9f, 1e9f };
                         float tmax[3] = { -1e9f, -1e9f, -1e9f };
 
-                        for (int ti = trisBefore; ti < static_cast<int>(g_triangles.size()); ++ti)
+                        for (int ti = trisBefore; ti < static_cast<int>(C().triangles.size()); ++ti)
                         {
-                            const WorldTriangle& wt = g_triangles[ti];
+                            const WorldTriangle& wt = C().triangles[ti];
 
                             const float xs[3] = { wt.ax, wt.bx, wt.cx };
                             const float ys[3] = { wt.ay, wt.by, wt.cy };
@@ -1144,7 +1185,7 @@ constexpr int kCapsuleStaleCollects = 90;
                         const bool lowPoly  = (trisThis <= 16 && longDim > 0.5f);
 
                         if ((slabLike || lowPoly) &&
-                            static_cast<int>(g_obstacles.size()) < g_maxObstacles)
+                            static_cast<int>(C().obstacles.size()) < g_maxObstacles)
                         {
                             Obstacle o;
                             o.kind = Obstacle::Kind::Box;
@@ -1158,7 +1199,7 @@ constexpr int kCapsuleStaleCollects = 90;
                             o.shallowOnly = 0;
                             o.modelId = static_cast<int>(b->m_nModelIndex);
 
-                            g_obstacles.push_back(o);
+                            C().obstacles.push_back(o);
                             ++dSlabs;
                         }
                     }
@@ -1171,7 +1212,7 @@ constexpr int kCapsuleStaleCollects = 90;
                         {
                             dNearAccD2 = d2;
                             dNearAccModel = modelId;
-                            dNearAccObs = static_cast<int>(g_obstacles.size() - obStart);
+                            dNearAccObs = static_cast<int>(C().obstacles.size() - obStart);
                             dNearAccTris = trisThis;
                         }
                     }
@@ -1206,19 +1247,149 @@ constexpr int kCapsuleStaleCollects = 90;
         g_bldStats.cullDist  = (dNearCullD2 >= 0.0f) ? std::sqrt(dNearCullD2) : -1.0f;
     }
 
+    // ------------------------------------------------------------
+    // 每帧动态实体快照（2026-12-11）
+    //
+    // 以前每次 Collect（每个 rig 一次）都完整遍历 ped / 车 / 物件三个池，
+    // 对每个实体查 col model、查/写一次 std::map —— 300 人 × 上百个 rig 每帧几十万次。
+    // 现在每帧遍历一次池子，把 {位置, 包围半径, 速度} 存进紧凑数组；
+    // Collect 只在数组里做距离筛选，命中的才进 AddEntity。
+    // ------------------------------------------------------------
+    struct DynEntity
+    {
+        CEntity* entity;
+        float x, y, z;
+        float bound;          // col 包围球半径
+        float vx, vy, vz;     // 本帧位移
+    };
+
+    std::vector<DynEntity> g_dynEntities;
+    std::unordered_map<CEntity*, CVector> g_dynPrevPos;
+    std::unordered_map<CEntity*, CVector> g_dynPrevPosNext;
+
     template <typename PoolType>
-    void CollectPool(PoolType* pool, const RwV3d& center, float radius)
+    void SnapshotPool(PoolType* pool)
     {
         if (!pool) return;
 
         for (int i = 0; i < pool->m_nSize; ++i)
         {
-            auto* entity = pool->GetAt(i);
+            CEntity* entity = pool->GetAt(i);
             if (!entity) continue;
 
-            AddEntity(entity, center, radius);
+            CColModel* col = entity->GetColModel();
+            if (!col) continue;
+
+            const CVector& pos = entity->GetPosition();
+
+            DynEntity d{};
+            d.entity = entity;
+            d.x = pos.x; d.y = pos.y; d.z = pos.z;
+            d.bound = col->m_boundSphere.m_fRadius;
+
+            auto prev = g_dynPrevPos.find(entity);
+
+            if (prev != g_dynPrevPos.end())
+            {
+                d.vx = pos.x - prev->second.x;
+                d.vy = pos.y - prev->second.y;
+                d.vz = pos.z - prev->second.z;
+            }
+
+            g_dynPrevPosNext[entity] = pos;
+            g_dynEntities.push_back(d);
         }
     }
+
+    void CollectDynamicEntities(const RwV3d& center, float radius)
+    {
+        for (const DynEntity& d : g_dynEntities)
+        {
+            // owner 总是交给 AddEntity（它负责"包含/排除自己"和诊断计数）
+            if (d.entity != g_ownerEntity)
+            {
+                const float dx = d.x - center.x;
+                const float dy = d.y - center.y;
+                const float dz = d.z - center.z;
+                const float reach = d.bound + radius;
+
+                if (dx * dx + dy * dy + dz * dz > reach * reach) continue;
+            }
+
+            AddEntity(d.entity, center, radius, d.vx, d.vy, d.vz);
+        }
+    }
+}
+
+void WorldCollision_BeginFrame()
+{
+    g_dynEntities.clear();
+    g_dynPrevPosNext.clear();
+
+    // 顺序与旧的 CollectPool 调用一致（障碍数有上限时谁先进有影响）
+    SnapshotPool(CPools::ms_pPedPool);
+    SnapshotPool(CPools::ms_pVehiclePool);
+    SnapshotPool(CPools::ms_pObjectPool);
+
+    g_dynPrevPos.swap(g_dynPrevPosNext);
+
+    // 胶囊注册的存活检查：以前按"Collect 次数"计（每个 rig 一次），
+    // rig 多时一帧就超过 90 次，帧开头注册的胶囊在同一帧后半段就被当成过期删掉。
+    // 现在按帧计。
+    ++g_collectCounter;
+
+    for (auto it = g_capsuleStamp.begin(); it != g_capsuleStamp.end(); )
+    {
+        if (g_collectCounter - it->second > kCapsuleStaleCollects)
+        {
+            g_entityCapsules.erase(it->first);
+            it = g_capsuleStamp.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+WorldCollisionContext* WorldCollision_CreateContext()
+{
+    return new WorldCollisionContext();
+}
+
+void WorldCollision_DestroyContext(WorldCollisionContext* ctx)
+{
+    if (t_boundContext == ctx) t_boundContext = nullptr;
+    delete ctx;
+}
+
+void WorldCollision_BindContext(WorldCollisionContext* ctx)
+{
+    t_boundContext = ctx;
+}
+
+void WorldCollision_CollectGroundOnly(const RwV3d& center)
+{
+    g_ownerEntity = nullptr;
+    g_includeOwner = false;
+
+    WorldCollisionContext& c = C();
+    c.ownerObstacleCount = 0;
+    c.obstacles.clear();
+    c.triangles.clear();
+    c.capsules.clear();
+    c.groundCache.clear();
+    c.ownTopPlate.active = false;
+    c.triGridValid = false;
+    c.triCells.clear();
+    c.triWide.clear();
+    c.triAllIdx.clear();
+
+    bool ok = false;
+    CEntity* hit = nullptr;
+
+    c.groundZ = CWorld::FindGroundZFor3DCoord(center.x, center.y, center.z + 1.0f, &ok, &hit);
+    c.haveGround = ok;
 }
 
 void WorldCollision_Collect(const RwV3d& center, float radius, CEntity* owner,
@@ -1226,21 +1397,21 @@ void WorldCollision_Collect(const RwV3d& center, float radius, CEntity* owner,
 {
     g_ownerEntity = owner;
     g_includeOwner = includeOwner;
-    g_ownerObstacleCount = 0;
-    g_obstacles.clear();
-    g_triangles.clear();
-    g_capsules.clear();
-    g_groundCache.clear();
+    C().ownerObstacleCount = 0;
+    C().obstacles.clear();
+    C().triangles.clear();
+    C().capsules.clear();
+    C().groundCache.clear();
 
     // 顶面托盘是"每个物件自己的"，换 rig 必须清掉
-    g_ownTopPlate.active = false;
+    C().ownTopPlate.active = false;
 
     // 三角面列表被清空了，旧索引必须作废，否则会拿旧下标去索引新列表（撞错面）。
     // 之后要么 EntityPhysics 调 BuildTriangleGrid，要么退回线性扫描。
-    g_triGridValid = false;
-    g_triCells.clear();
-    g_triWide.clear();
-    g_triAllIdx.clear();
+    C().triGridValid = false;
+    C().triCells.clear();
+    C().triWide.clear();
+    C().triAllIdx.clear();
 
     if (radius <= 0.05f) radius = 0.05f;
 
@@ -1252,13 +1423,12 @@ void WorldCollision_Collect(const RwV3d& center, float radius, CEntity* owner,
         const float groundZ = CWorld::FindGroundZFor3DCoord(
             center.x, center.y, center.z + 1.0f, &ok, &hit);
 
-        g_haveGround = ok;
-        g_groundZ = groundZ;
+        C().haveGround = ok;
+        C().groundZ = groundZ;
     }
 
-    CollectPool(CPools::ms_pPedPool, center, radius);
-    CollectPool(CPools::ms_pVehiclePool, center, radius);
-    CollectPool(CPools::ms_pObjectPool, center, radius);
+    // 动态实体（人 / 车 / 物件）：用本帧快照（见 WorldCollision_BeginFrame）
+    CollectDynamicEntities(center, radius);
 
     // 静态建筑（CBuilding）：扇区链表枚举（owner 自己会被排除）
     //
@@ -1268,7 +1438,7 @@ void WorldCollision_Collect(const RwV3d& center, float radius, CEntity* owner,
     // （只有地图路径因为收集时机不同才碰巧能拿到）。
     {
         const int capSave = g_trianglesCap;
-        const int need    = static_cast<int>(g_triangles.size()) + g_buildingTriBudget;
+        const int need    = static_cast<int>(C().triangles.size()) + g_buildingTriBudget;
 
         g_trianglesCap = std::max(capSave, need);
 
@@ -1286,7 +1456,18 @@ void WorldCollision_Collect(const RwV3d& center, float radius, CEntity* owner,
     {
         if (kv.first == g_ownerEntity) continue;
 
-        for (const auto& cap : kv.second)
+        // 整个人先按包围球粗筛（2026-12-11：以前对每个人的每根胶囊都算一遍）
+        {
+            const EntityCapsuleSet& set = kv.second;
+            const float ex = set.cx - center.x;
+            const float ey = set.cy - center.y;
+            const float ez = set.cz - center.z;
+            const float reachSet = radius + set.r + 0.6f;
+
+            if (ex * ex + ey * ey + ez * ez > reachSet * reachSet) continue;
+        }
+
+        for (const auto& cap : kv.second.caps)
         {
             const float mx = (cap.ax + cap.bx) * 0.5f - center.x;
             const float my = (cap.ay + cap.by) * 0.5f - center.y;
@@ -1296,26 +1477,12 @@ void WorldCollision_Collect(const RwV3d& center, float radius, CEntity* owner,
 
             if (mx * mx + my * my + mz * mz > reach * reach) continue;
 
-            if (g_capsules.size() >= 256) break;
-            g_capsules.push_back(cap);
+            if (C().capsules.size() >= 256) break;
+            C().capsules.push_back(cap);
         }
     }
 
-    // 丢掉很久没更新的注册（人物销毁/走远后没人来注销）
-    ++g_collectCounter;
-
-    for (auto it = g_capsuleStamp.begin(); it != g_capsuleStamp.end(); )
-    {
-        if (g_collectCounter - it->second > kCapsuleStaleCollects)
-        {
-            g_entityCapsules.erase(it->first);
-            it = g_capsuleStamp.erase(it);
-        }
-        else
-        {
-            ++it;
-        }
-    }
+    // 过期注册的清理移到了 WorldCollision_BeginFrame（按帧计，而不是按 Collect 次数）
 }
 
 void WorldCollision_SetEntityCapsules(CEntity* entity,
@@ -1330,14 +1497,15 @@ void WorldCollision_SetEntityCapsules(CEntity* entity,
         return;
     }
 
-    if (g_entityCapsules.size() > 256 &&
+    if (g_entityCapsules.size() > 1024 &&   // 2026-12-11：256 → 1024（300 人时会反复整表清空）
         g_entityCapsules.find(entity) == g_entityCapsules.end())
     {
         g_entityCapsules.clear();
         g_capsuleStamp.clear();
     }
 
-    auto& list = g_entityCapsules[entity];
+    EntityCapsuleSet& set = g_entityCapsules[entity];
+    auto& list = set.caps;
     list.clear();
 
     for (int i = 0; i < count; ++i)
@@ -1355,6 +1523,32 @@ void WorldCollision_SetEntityCapsules(CEntity* entity,
         list.push_back(o);
     }
 
+    // 包围球：端点 AABB 的中心 + 半对角线 + 最大胶囊半径
+    if (!list.empty())
+    {
+        float mnx = list[0].ax, mny = list[0].ay, mnz = list[0].az;
+        float mxx = mnx, mxy = mny, mxz = mnz;
+        float maxR = 0.0f;
+
+        for (const auto& o : list)
+        {
+            mnx = std::min({ mnx, o.ax, o.bx }); mxx = std::max({ mxx, o.ax, o.bx });
+            mny = std::min({ mny, o.ay, o.by }); mxy = std::max({ mxy, o.ay, o.by });
+            mnz = std::min({ mnz, o.az, o.bz }); mxz = std::max({ mxz, o.az, o.bz });
+            maxR = std::max(maxR, o.radius);
+        }
+
+        set.cx = 0.5f * (mnx + mxx);
+        set.cy = 0.5f * (mny + mxy);
+        set.cz = 0.5f * (mnz + mxz);
+
+        const float hx = 0.5f * (mxx - mnx);
+        const float hy = 0.5f * (mxy - mny);
+        const float hz = 0.5f * (mxz - mnz);
+
+        set.r = std::sqrt(hx * hx + hy * hy + hz * hz) + maxR;
+    }
+
     g_capsuleStamp[entity] = g_collectCounter;
 }
 
@@ -1367,14 +1561,14 @@ void WorldCollision_ClearEntityCapsules(CEntity* entity)
 
 int WorldCollision_CapsuleCount()
 {
-    return static_cast<int>(g_capsules.size());
+    return static_cast<int>(C().capsules.size());
 }
 
 float WorldCollision_NearestCapsuleDistance(const RwV3d& p)
 {
     float best = -1.0f;
 
-    for (const auto& cp : g_capsules)
+    for (const auto& cp : C().capsules)
     {
         const float abx = cp.bx - cp.ax, aby = cp.by - cp.ay, abz = cp.bz - cp.az;
         const float abLenSq = abx * abx + aby * aby + abz * abz;
@@ -1412,14 +1606,14 @@ bool SegmentHitsTriangle(const WorldTriangle& t,
 
 void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
 {
-    g_lastHit = false;
-    g_lastImpulse = { 0.0f, 0.0f, 0.0f };
-    g_hitKind = 0;
-    g_hitModel = -1;
-    g_hitDepth = 0.0f;
+    C().lastHit = false;
+    C().lastImpulse = { 0.0f, 0.0f, 0.0f };
+    C().hitKind = 0;
+    C().hitModel = -1;
+    C().hitDepth = 0.0f;
 
     // 地面碰撞：只有接近地面时才逐点采样（长披风会覆盖较大面积）
-    if (g_haveGround && point.z < g_groundZ + 1.2f)
+    if (C().haveGround && point.z < C().groundZ + 1.2f)
     {
         const float gz = GroundZAt(point.x, point.y, point.z + 0.6f);
 
@@ -1436,14 +1630,14 @@ void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
                 // 单帧最多抬 5cm：坡面/长披风都能在几帧内收敛，
                 // 但不会一帧把粒子瞬移到坡面上（那会被当成撕开）。
                 point.z += std::min(lift, 0.05f);
-                g_lastHit = true;
-                g_hitKind = 1;
-                g_hitModel = -1;
-                g_hitDepth = lift;
+                C().lastHit = true;
+                C().hitKind = 1;
+                C().hitModel = -1;
+                C().hitDepth = lift;
             }
             else
             {
-                ++g_groundLiftRejected;
+                ++C().groundLiftRejected;
             }
         }
     }
@@ -1453,48 +1647,48 @@ void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
     // 只向上推：布粒子落在物件 XY 范围内、且低于顶面（band 以内）就抬到顶面之上。
     // 不往下、不往侧面推，所以挂在上面的布不会被掀飞也不会抖。
     // ------------------------------------------------------------
-    if (g_ownTopPlate.active &&
-        point.x > g_ownTopPlate.minX && point.x < g_ownTopPlate.maxX &&
-        point.y > g_ownTopPlate.minY && point.y < g_ownTopPlate.maxY)
+    if (C().ownTopPlate.active &&
+        point.x > C().ownTopPlate.minX && point.x < C().ownTopPlate.maxX &&
+        point.y > C().ownTopPlate.minY && point.y < C().ownTopPlate.maxY)
     {
-        const float target = g_ownTopPlate.topZ + margin;
+        const float target = C().ownTopPlate.topZ + margin;
 
-        if (point.z < target && point.z > g_ownTopPlate.topZ - g_ownTopPlate.band)
+        if (point.z < target && point.z > C().ownTopPlate.topZ - C().ownTopPlate.band)
         {
             const float lift = std::min(target - point.z, 0.05f);
 
             point.z += lift;
 
-            g_lastHit = true;
-            g_hitKind = 6;
-            g_hitModel = -1;
-            g_hitDepth = lift;
+            C().lastHit = true;
+            C().hitKind = 6;
+            C().hitModel = -1;
+            C().hitDepth = lift;
         }
     }
 
     // 逐三角面碰撞
     // 候选三角形：网格可用时只扫"该点所在格"里的面（大面已追加到每一格）；
     // 网格没建（或大面过多）时退回全扫。判定逻辑本身完全不变。
-    const int*  candIdx = g_triAllIdx.data();
-    int         candCount = static_cast<int>(g_triAllIdx.size());
+    const int*  candIdx = C().triAllIdx.data();
+    int         candCount = static_cast<int>(C().triAllIdx.size());
 
-    if (g_triGridValid)
+    if (C().triGridValid)
     {
         const int ix = static_cast<int>(std::floor(point.x / kTriCellSize));
         const int iy = static_cast<int>(std::floor(point.y / kTriCellSize));
         const int iz = static_cast<int>(std::floor(point.z / kTriCellSize));
 
-        auto it = g_triCells.find(CellKey(ix, iy, iz));
+        auto it = C().triCells.find(CellKey(ix, iy, iz));
 
-        if (it != g_triCells.end())
+        if (it != C().triCells.end())
         {
             candIdx = it->second.data();
             candCount = static_cast<int>(it->second.size());
         }
         else
         {
-            candIdx = g_triWide.data();
-            candCount = static_cast<int>(g_triWide.size());
+            candIdx = C().triWide.data();
+            candCount = static_cast<int>(C().triWide.size());
         }
     }
 
@@ -1502,13 +1696,13 @@ void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
     {
         const int triIndex = candIdx[candI];
 
-        if (triIndex < 0 || triIndex >= static_cast<int>(g_triangles.size())) continue;
+        if (triIndex < 0 || triIndex >= static_cast<int>(C().triangles.size())) continue;
 
-        const WorldTriangle& t = g_triangles[static_cast<size_t>(triIndex)];
+        const WorldTriangle& t = C().triangles[static_cast<size_t>(triIndex)];
 
         // "自己物件"的网格碰撞体用更厚的 skin：通用 margin 只有 1cm，
         // 而地图布料的网格边长常在 3cm 以上，1cm 会让布直接从面上漏过去。
-        const float triMargin = ((t.ownCol != 0) ? std::max(margin, g_ownColSkin) : margin)
+        const float triMargin = ((t.ownCol != 0) ? std::max(margin, C().ownColSkin) : margin)
                               + t.skin;
 
         // ------------------------------------------------------------
@@ -1518,7 +1712,7 @@ void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
         // 这里检查 prev→point 这一小步有没有穿过三角形，命中就推回入射侧。
         // 只开给 ownCol，避免影响头发/人物那些已经调好的行为。
         // ------------------------------------------------------------
-        if (t.ownCol != 0 && g_ownColSweep)
+        if (t.ownCol != 0 && C().ownColSweep)
         {
             float tHit = 0.0f, entrySign = 1.0f;
 
@@ -1533,11 +1727,11 @@ void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
                 point.y = hy + t.ny * entrySign * triMargin;
                 point.z = hz + t.nz * entrySign * triMargin;
 
-                g_lastHit = true;
-                g_lastImpulse = { t.vx, t.vy, t.vz };
-                g_hitKind = 2;
-                g_hitModel = t.modelId;
-                g_hitDepth = triMargin;
+                C().lastHit = true;
+                C().lastImpulse = { t.vx, t.vy, t.vz };
+                C().hitKind = 2;
+                C().hitModel = t.modelId;
+                C().hitDepth = triMargin;
 
                 continue;
             }
@@ -1655,11 +1849,11 @@ void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
                 point.y += t.ny * push;
                 point.z += t.nz * push;
 
-                g_lastHit = true;
-                g_lastImpulse = { t.vx, t.vy, t.vz };
-                g_hitKind = 2;
-                g_hitModel = t.modelId;
-                g_hitDepth = std::fabs(push);
+                C().lastHit = true;
+                C().lastImpulse = { t.vx, t.vy, t.vz };
+                C().hitKind = 2;
+                C().hitModel = t.modelId;
+                C().hitDepth = std::fabs(push);
             }
 
             continue;
@@ -1671,17 +1865,17 @@ void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
         point.x = qx + dx * inv;
         point.y = qy + dy * inv;
         point.z = qz + dz * inv;
-        g_lastHit = true;
-        g_lastImpulse = { t.vx, t.vy, t.vz };
-        g_hitKind = 2;
-        g_hitModel = t.modelId;
-        g_hitDepth = margin - dist;
+        C().lastHit = true;
+        C().lastImpulse = { t.vx, t.vy, t.vz };
+        C().hitKind = 2;
+        C().hitModel = t.modelId;
+        C().hitDepth = margin - dist;
     }
 
     // ------------------------------------------------------------
     // 人物骨胶囊（点 vs 胶囊）
     // ------------------------------------------------------------
-    for (const auto& cp : g_capsules)
+    for (const auto& cp : C().capsules)
     {
         const float abx = cp.bx - cp.ax, aby = cp.by - cp.ay, abz = cp.bz - cp.az;
         const float abLenSq = abx * abx + aby * aby + abz * abz;
@@ -1715,14 +1909,14 @@ void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
         point.y = qy + dy * inv;
         point.z = qz + dz * inv;
 
-        g_lastHit = true;
-        g_lastImpulse = { cp.vx, cp.vy, cp.vz };
-        g_hitKind = 5;
-        g_hitModel = cp.modelId;
-        g_hitDepth = r - dist;
+        C().lastHit = true;
+        C().lastImpulse = { cp.vx, cp.vy, cp.vz };
+        C().hitKind = 5;
+        C().hitModel = cp.modelId;
+        C().hitDepth = r - dist;
     }
 
-    for (const auto& o : g_obstacles)
+    for (const auto& o : C().obstacles)
     {
         if (o.kind == Obstacle::Kind::Sphere)
         {
@@ -1746,11 +1940,11 @@ void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
             point.y = o.cy + dy * inv;
             point.z = o.cz + dz * inv;
 
-            g_lastHit = true;
-            g_lastImpulse = { o.vx, o.vy, o.vz };
-            g_hitKind = 3;
-            g_hitModel = o.modelId;
-            g_hitDepth = r - dist;
+            C().lastHit = true;
+            C().lastImpulse = { o.vx, o.vy, o.vz };
+            C().hitKind = 3;
+            C().hitModel = o.modelId;
+            C().hitDepth = r - dist;
             continue;
         }
 
@@ -1811,11 +2005,11 @@ void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
         // "所属建筑自己的碰撞体"：只修刚穿进去的浅穿透
         if (o.shallowOnly != 0 && pen > kShallowDepth) continue;
 
-        g_lastHit = true;
-        g_lastImpulse = { o.vx, o.vy, o.vz };
-        g_hitKind = 4;
-        g_hitModel = o.modelId;
-        g_hitDepth = pen;
+        C().lastHit = true;
+        C().lastImpulse = { o.vx, o.vy, o.vz };
+        C().hitKind = 4;
+        C().hitModel = o.modelId;
+        C().hitDepth = pen;
 
         switch (axis)
         {
@@ -1835,19 +2029,19 @@ void WorldCollision_CollidePoint(RwV3d& point, const RwV3d& prev, float margin)
 
 bool WorldCollision_LastHit()
 {
-    return g_lastHit;
+    return C().lastHit;
 }
 
 void WorldCollision_LastImpulse(RwV3d& out)
 {
-    out = g_lastImpulse;
+    out = C().lastImpulse;
 }
 
 void WorldCollision_LastHitInfo(WorldCollisionHitInfo& out)
 {
-    out.kind = g_hitKind;
-    out.modelId = g_hitModel;
-    out.depth = g_hitDepth;
+    out.kind = C().hitKind;
+    out.modelId = C().hitModel;
+    out.depth = C().hitDepth;
 }
 
 // ============================================================
@@ -1916,12 +2110,12 @@ void WorldCollision_SetBuildingBoxShallow(int enabled)
 
 void WorldCollision_SetOwnColSkin(float skin)
 {
-    g_ownColSkin = std::clamp(skin, 0.01f, 0.15f);
+    C().ownColSkin = std::clamp(skin, 0.01f, 0.15f);
 }
 
 void WorldCollision_SetOwnColSweep(int enabled)
 {
-    g_ownColSweep = (enabled != 0);
+    C().ownColSweep = (enabled != 0);
 }
 
 void WorldCollision_SetVehicleMesh(int enabled)
@@ -1971,12 +2165,12 @@ void WorldCollision_GetBuildingStats(WorldBuildingStats& out)
 
 int WorldCollision_ObstacleCount()
 {
-    return static_cast<int>(g_obstacles.size());
+    return static_cast<int>(C().obstacles.size());
 }
 
 int WorldCollision_OwnerObstacleCount()
 {
-    return g_ownerObstacleCount;
+    return C().ownerObstacleCount;
 }
 
 void WorldCollision_BuildTriangleGrid()
@@ -1992,7 +2186,7 @@ void WorldCollision_SetOwnTopPlate(float minX, float minY, float maxX, float max
 
 void WorldCollision_ClearOwnTopPlate()
 {
-    g_ownTopPlate.active = false;
+    C().ownTopPlate.active = false;
 }
 
 void WorldCollision_SetOwnTopPlateFromEntity(CEntity* entity, float band)
@@ -2041,7 +2235,7 @@ void WorldCollision_OwnColTriBounds(RwV3d& outMin, RwV3d& outMax, int& outCount)
     outMax = { -1e9f, -1e9f, -1e9f };
     outCount = 0;
 
-    for (const auto& t : g_triangles)
+    for (const auto& t : C().triangles)
     {
         if (t.ownCol == 0) continue;
 
@@ -2062,7 +2256,7 @@ float WorldCollision_DistanceToOwnColTris(const RwV3d& p)
 {
     float best = -1.0f;
 
-    for (const auto& t : g_triangles)
+    for (const auto& t : C().triangles)
     {
         if (t.ownCol == 0) continue;
 
@@ -2153,7 +2347,7 @@ float WorldCollision_DistanceToOwnColTris(const RwV3d& p)
 
 int WorldCollision_TriangleCount()
 {
-    return static_cast<int>(g_triangles.size());
+    return static_cast<int>(C().triangles.size());
 }
 
 // ============================================================
@@ -2199,7 +2393,7 @@ int WorldCollision_AddEntityOwnColModel(CEntity* entity,
 
     const Basis basis = GetEntityBasis(entity);
     const int modelId = static_cast<int>(entity->m_nModelIndex);
-    const int before = static_cast<int>(g_obstacles.size());
+    const int before = static_cast<int>(C().obstacles.size());
 
     const float cull = (cullRadius > 0.2f) ? cullRadius : 0.2f;
 
@@ -2266,10 +2460,10 @@ int WorldCollision_AddEntityOwnColModel(CEntity* entity,
     // 自身碰撞体统一加余量（默认沿用 mapselfmargin；objselfcol 传自己的 objselfmargin）
     const float marginUse = (marginOverride >= 0.0f) ? marginOverride : g_mapObjMargin;
 
-    if (marginUse > 0.0f && g_obstacles.size() > static_cast<size_t>(before))
+    if (marginUse > 0.0f && C().obstacles.size() > static_cast<size_t>(before))
     {
-        for (size_t k = static_cast<size_t>(before); k < g_obstacles.size(); ++k)
-            g_obstacles[k].grow = marginUse;
+        for (size_t k = static_cast<size_t>(before); k < C().obstacles.size(); ++k)
+            C().obstacles[k].grow = marginUse;
     }
 
     // ---- 网格碰撞体（三角面）----
@@ -2277,7 +2471,7 @@ int WorldCollision_AddEntityOwnColModel(CEntity* entity,
     // 用 ownCol=1：判定时吃 kOwnColMargin(4cm) 的 skin，否则 1cm 会漏。
     // forcedScale = 1/128：COL 的压缩顶点是 int16，标准比例；
     // 不强制的话，包围盒不可信时会标定出离谱缩放 ⇒ 顶点被甩远 ⇒ 全被裁剪。
-    const int trisBefore = static_cast<int>(g_triangles.size());
+    const int trisBefore = static_cast<int>(C().triangles.size());
 
     const bool hasTriData = (data->m_nNumTriangles > 0);
 
@@ -2303,10 +2497,10 @@ int WorldCollision_AddEntityOwnColModel(CEntity* entity,
         g_trianglesCap = savedCap;
     }
 
-    const int trisAdded = static_cast<int>(g_triangles.size()) - trisBefore;
+    const int trisAdded = static_cast<int>(C().triangles.size()) - trisBefore;
 
     // 返回值把三角面也算进去（诊断里 selfCol 能反映"到底加到了东西没有"）
-    return (static_cast<int>(g_obstacles.size()) - before) + trisAdded;
+    return (static_cast<int>(C().obstacles.size()) - before) + trisAdded;
 }
 
 // ============================================================
@@ -2478,7 +2672,7 @@ namespace
 
         // 预算 = 全局上限 - 已有点数；按距离取最近的
         const int budget = static_cast<int>(g_trianglesCap)
-                         - static_cast<int>(g_triangles.size());
+                         - static_cast<int>(C().triangles.size());
 
         if (budget <= 0) return 0;
 
@@ -2493,7 +2687,7 @@ namespace
 
         for (int i = 0; i < take; ++i)
         {
-            g_triangles.push_back(s_cands[i].tri);
+            C().triangles.push_back(s_cands[i].tri);
             ++added;
         }
 
@@ -2576,23 +2770,23 @@ int WorldCollision_AddEntityOwnMesh(CEntity* entity,
 
 int WorldCollision_GroundLiftRejected()
 {
-    return g_groundLiftRejected;
+    return C().groundLiftRejected;
 }
 
 void WorldCollision_ResetGroundLiftRejected()
 {
-    g_groundLiftRejected = 0;
+    C().groundLiftRejected = 0;
 }
 
 void WorldCollision_Clear()
 {
-    g_obstacles.clear();
-    g_triangles.clear();
-    g_capsules.clear();
-    g_ownTopPlate.active = false;
-    g_triGridValid = false;
-    g_triCells.clear();
-    g_triWide.clear();
-    g_triAllIdx.clear();
-    g_haveGround = false;
+    C().obstacles.clear();
+    C().triangles.clear();
+    C().capsules.clear();
+    C().ownTopPlate.active = false;
+    C().triGridValid = false;
+    C().triCells.clear();
+    C().triWide.clear();
+    C().triAllIdx.clear();
+    C().haveGround = false;
 }

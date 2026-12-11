@@ -19,8 +19,11 @@
 #include "CText.h"
 #include "CKeyGen.h"
 #include "CPedClothesDesc.h"
+#include "CPlayerData.h"
+#include "CPlayerPed.h"
 #include "CStreaming.h"
 #include "CRenderer.h"
+#include "CCamera.h"
 #include "safetyhook.hpp"
 #include "rpskin.h"
 #include "rphanim.h"
@@ -35,7 +38,15 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <windows.h>
 
 namespace
@@ -44,10 +55,27 @@ namespace
     // 运行状态
     // ------------------------------------------------------------
 
+    struct CollisionContextDeleter
+    {
+        void operator()(WorldCollisionContext* c) const { WorldCollision_DestroyContext(c); }
+    };
+
     struct Entry
     {
         RpGeometry* clone = nullptr;
         GeometryPhysics rig;
+
+        // 本 rig 自己的碰撞数据（主线程收集，工作线程步进时只读）
+        std::unique_ptr<WorldCollisionContext, CollisionContextDeleter> ctx;
+
+        int   baseIterations = 12;     // 建 rig 时的迭代次数（LOD 降迭代时以它为上限）
+        int   lastQueuedFrame = -1;    // 本帧是否已排进步进队列（防止同一 rig 被两个线程同时步进）
+
+        // ---- LOD / 降频状态（2026-12-11 性能：300 人场景）----
+        float   pendingDt    = 0.0f;   // 跳过的帧累积的时间（降频步进时一次补上）
+        int     skipCounter  = 0;      // 降频计数
+        bool    frozen       = false;  // 上一帧是否被冻结（屏幕外 / 太远）
+        CVector frozenPos    = {};     // 冻结时实体位置（恢复时整体平移粒子）
     };
 
     struct Candidate
@@ -55,6 +83,16 @@ namespace
         RpAtomic* atomic = nullptr;
         int       modelIndex = -1;
         CEntity*  entity = nullptr;
+
+        // ---- 存活校验（2026-12-11）----
+        // 候选表 30 帧才重扫一次；期间实体可能被删除（池槽释放/复用），
+        // 继续用 entity / atomic 指针就是悬空访问。这里记下收集时的池槽和槽 ID
+        // （游戏每次复用槽位都会把 ID +1），每帧先查池的字节表再碰实体内存。
+        int       poolKind = -1;       // 0 = ped, 1 = vehicle, 2 = object, -1 = 不校验
+        int       slot = -1;
+        unsigned char slotId = 0;
+        RwObject* rwObject = nullptr;  // 收集时的 clump/atomic（武器则是 m_pWeaponObject）
+        bool      weapon = false;
     };
 
     std::map<RpAtomic*, Entry>   g_entries;
@@ -70,6 +108,213 @@ namespace
 
     int g_scanCountdown = 0;
     int g_frameCounter = 0;
+
+    // ------------------------------------------------------------
+    // 性能 / LOD（2026-12-11，ini 可调；见 docs 第 13 节）
+    //
+    //   lodfull=15      该距离（米，相机）内：每帧全速步进
+    //   lodhalf=30      该距离内：每 2 帧步进一次（dt 累积补上）
+    //   lodfar=50       该距离内：每 4 帧步进一次；超出 → 冻结（不步进不写回）
+    //   offscreenfreeze=1  屏幕外的实体冻结
+    //   maxfullrigs=24  同时全速步进的 rig 上限（按距离取最近的 N 个，其余降一级）
+    //   createdist=50   超过该距离不新建 rig（rig 槽位留给近处的人）
+    //   maxcreates=2    每帧最多新建几个 rig（避免 300 人刷出来时一帧卡死）
+    // ------------------------------------------------------------
+    float g_lodFullDist    = 15.0f;
+    float g_lodHalfDist    = 30.0f;
+    float g_lodFarDist     = 50.0f;
+    bool  g_offscreenFreeze = true;
+    int   g_maxFullRigs    = 24;
+    float g_createDist     = 50.0f;
+    int   g_maxCreatesPerFrame = 2;
+
+    //   lodmiditers=6   半速（每 2 帧）rig 的约束迭代上限（全速用模型自己的，默认 12）
+    //   lodfariters=4   1/4 速 rig 的约束迭代上限
+    //   farcollide=0    1/4 速 rig 是否做完整世界碰撞（0 = 只碰地面，省掉收集）
+    //   physthreads=0   步进线程数：0 = 自动（核数-1，最多 4），1 = 关闭多线程
+    int   g_lodMidIters  = 6;
+    int   g_lodFarIters  = 4;
+    bool  g_farCollide   = false;
+    int   g_physThreads  = 0;
+
+    // ------------------------------------------------------------
+    // 步进线程池（2026-12-11）
+    //
+    // 只并行 StepGeometryPhysics：它只读写自己的 rig + 自己的碰撞上下文。
+    // 碰撞收集 / 骨架同步 / 写回几何体（RpGeometryLock）都留在主线程。
+    // 主线程在 Run 里也一起领任务，并且等全部做完才返回 —— 期间游戏本身
+    // 不会运行，所以工作线程读到的骨骼矩阵、实体位置都是稳定的。
+    // ------------------------------------------------------------
+    class StepWorkerPool
+    {
+    public:
+        ~StepWorkerPool()
+        {
+            // DLL 卸载/进程退出时处于 loader lock 中，join 可能死锁：只通知后分离
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stop = true;
+            }
+            m_wake.notify_all();
+            for (auto& t : m_threads) if (t.joinable()) t.detach();
+        }
+
+        int ThreadCount() const { return static_cast<int>(m_threads.size()); }
+
+        // 只在两次 Run 之间调用（主线程）
+        void EnsureThreads(int count)
+        {
+            count = std::clamp(count, 0, 16);
+            while (static_cast<int>(m_threads.size()) < count)
+                m_threads.emplace_back([this] { WorkerMain(); });
+        }
+
+        // 并行执行 fn(0..jobCount-1)，主线程参与，全部完成后返回
+        void Run(int jobCount, const std::function<void(int)>& fn)
+        {
+            if (jobCount <= 0) return;
+
+            if (m_threads.empty() || jobCount == 1)
+            {
+                for (int i = 0; i < jobCount; ++i) fn(i);
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_fn = &fn;
+                m_jobCount = jobCount;
+                m_next.store(0);
+                m_busy = static_cast<int>(m_threads.size());
+                ++m_generation;
+            }
+            m_wake.notify_all();
+
+            DrainJobs();
+
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_done.wait(lock, [this] { return m_busy == 0; });
+            m_fn = nullptr;
+        }
+
+    private:
+        void DrainJobs()
+        {
+            for (;;)
+            {
+                const int i = m_next.fetch_add(1);
+                if (i >= m_jobCount) break;
+
+                try { (*m_fn)(i); }
+                catch (...) { /* 单个 rig 出错不影响其它 rig，也不能让异常逃出线程 */ }
+            }
+        }
+
+        void WorkerMain()
+        {
+            unsigned seen = 0;
+
+            for (;;)
+            {
+                {
+                    std::unique_lock<std::mutex> lock(m_mutex);
+                    m_wake.wait(lock, [&] { return m_stop || m_generation != seen; });
+                    if (m_stop) return;
+                    seen = m_generation;
+                }
+
+                DrainJobs();
+
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (--m_busy == 0) m_done.notify_one();
+                }
+            }
+        }
+
+        std::vector<std::thread> m_threads;
+        std::mutex               m_mutex;
+        std::condition_variable  m_wake;
+        std::condition_variable  m_done;
+        const std::function<void(int)>* m_fn = nullptr;
+        int                      m_jobCount = 0;
+        std::atomic<int>         m_next{ 0 };
+        int                      m_busy = 0;
+        unsigned                 m_generation = 0;
+        bool                     m_stop = false;
+    };
+
+    StepWorkerPool g_stepPool;
+
+    // 本帧排队等待步进的 rig（阶段 A 收集 → 阶段 B 并行步进 → 阶段 C 主线程写回）
+    struct StepJob
+    {
+        Entry*    entry = nullptr;
+        RpAtomic* atomic = nullptr;
+        CEntity*  entity = nullptr;
+        int       modelIndex = -1;
+        float     dt = 0.0f;
+    };
+
+    std::vector<StepJob> g_stepJobs;
+
+    // 候选是否仍然有效（见 Candidate 注释）：先查池字节表，通过后才读实体内存
+    template <typename PoolType>
+    bool PoolSlotAlive(PoolType* pool, int slot, unsigned char slotId)
+    {
+        if (!pool || slot < 0 || slot >= pool->m_nSize) return false;
+        if (pool->IsFreeSlotAtIndex(slot)) return false;
+        return pool->GetIdAt(slot) == slotId;
+    }
+
+    bool CandidateStillValid(const Candidate& c)
+    {
+        if (c.poolKind < 0 || !c.entity) return true;
+
+        bool alive = false;
+
+        switch (c.poolKind)
+        {
+        case 0: alive = PoolSlotAlive(CPools::ms_pPedPool, c.slot, c.slotId); break;
+        case 1: alive = PoolSlotAlive(CPools::ms_pVehiclePool, c.slot, c.slotId); break;
+        case 2: alive = PoolSlotAlive(CPools::ms_pObjectPool, c.slot, c.slotId); break;
+        default: break;
+        }
+
+        if (!alive) return false;
+
+        // 实体还在，但模型/武器可能换了 —— 旧 clump 连同它的 atomic 已被销毁
+        RwObject* now = c.weapon
+            ? static_cast<CPed*>(c.entity)->m_pWeaponObject
+            : c.entity->m_pRwObject;
+
+        if (now != c.rwObject) return false;
+
+        // 人物：换装（尤其 CJ）会在**同一个 clump** 里换掉 atomic，clump 指针不变。
+        // 确认 atomic 仍挂在这个 clump 上（只遍历活着的 clump 链表，不碰 atomic 本身）。
+        if (c.poolKind == 0 && !c.weapon && now && RwObjectGetType(now) == rpCLUMP)
+        {
+            struct FindCtx { RpAtomic* want; bool found; } ctx{ c.atomic, false };
+
+            RpClumpForAllAtomics(reinterpret_cast<RpClump*>(now),
+                [](RpAtomic* a, void* data) -> RpAtomic*
+                {
+                    auto* f = static_cast<FindCtx*>(data);
+                    if (a == f->want) { f->found = true; return nullptr; }
+                    return a;
+                },
+                &ctx);
+
+            return ctx.found;
+        }
+
+        return true;
+    }
+
+    // 确定不需要物理的 atomic（无 dat / 无标记色 / 不在白名单 / 初始化失败）。
+    // 以前每帧对每个候选（300 人 × 多个 atomic）重新判断一遍；
+    // 现在记住 (atomic -> geometry)，几何体不变就直接跳过。重扫时清空。
+    std::unordered_map<RpAtomic*, RpGeometry*> g_rejected;
 
     std::map<RpGeometry*, GeometryPhysics> g_mapRigs;
     std::set<int> g_whitelistDebugSet;
@@ -532,6 +777,7 @@ namespace
         g_pendingInstances.clear();
         g_candidates.clear();
         g_markerCache.clear();
+        g_rejected.clear();
 
         std::ostringstream oss;
         oss << "[LoadGuard] reset (" << reason << ")"
@@ -1421,23 +1667,29 @@ namespace
                 continue;
             }
 
-            std::map<int, int> boneByNode;
+            // 2026-12-11：以前每个 ped 每帧建一个 std::map<int,int>（~32 次堆分配），
+            // 300 人时光这里就是上万次分配/帧。改成线性查找节点表（numNodes≈32，无分配）。
+            RpHAnimHierarchy* const hier = hc.h;
 
-            for (RwInt32 n = 0; n < hc.h->numNodes; ++n)
-                boneByNode[hc.h->pNodeInfo[n].nodeID] = static_cast<int>(n);
+            auto findBone = [hier](int nodeId) -> int
+            {
+                for (RwInt32 n = 0; n < hier->numNodes; ++n)
+                    if (hier->pNodeInfo[n].nodeID == nodeId) return static_cast<int>(n);
+                return -1;
+            };
 
             buf.clear();
 
             auto addCap = [&](int idA, int idB, float radius)
             {
-                auto ia = boneByNode.find(idA);
-                auto ib = boneByNode.find(idB);
+                const int ia = findBone(idA);
+                const int ib = (idB == idA) ? ia : findBone(idB);
 
-                if (ia == boneByNode.end() || ib == boneByNode.end()) return;
+                if (ia < 0 || ib < 0) return;
                 if (radius <= 0.0f) return;
 
-                const RwMatrix& ma = mats[ia->second];
-                const RwMatrix& mb = mats[ib->second];
+                const RwMatrix& ma = mats[ia];
+                const RwMatrix& mb = mats[ib];
 
                 WorldCapsule w;
                 w.ax = ma.pos.x; w.ay = ma.pos.y; w.az = ma.pos.z;
@@ -1634,11 +1886,383 @@ namespace
         return true;
     }
 
+    // ============================================================
+    // CJ（玩家）按部件合成 dat（2026-12-11）
+    //
+    // CJ 的网格是游戏按当前衣服把 player.img 的部件拼起来的，顶点数随搭配变化。
+    // 以前每套衣服都要进游戏 dump 一次、再生成 player_<顶点数>.dat；而且只按
+    // 顶点数取 dat —— 两套顶点数相同的衣服会互相套错，数不对时还会"取最接近的
+    // dat 做坐标匹配"，把别的衣服的布料涂到当前衣服上。
+    //
+    // 现在：生成器给每个"会动的部件"写一份 vertexphysics\cj\<部件名>.dat
+    // （部件自己的顶点顺序 + DFF 原始坐标）。建 rig 时：
+    //   1) 从 CPedClothesDesc 读当前穿着的部件 key（CKeyGen 大写哈希 = 部件名）；
+    //   2) 在拼好的网格里为每个部件找它所在的那一段顶点：
+    //      先用几对"远端顶点"的距离粗筛起点，再对候选段做仿射最小二乘
+    //      （吸收胖/壮体型造成的几厘米形变），中位误差 < 2.5cm 才算对上；
+    //   3) 对上的段填部件颜色，其余全是刚性（白）。
+    // 对不上就不给物理（宁可不动，也不涂错）。结果按网格坐标哈希缓存。
+    // ============================================================
+    constexpr int   kPlayerModelId = 0;
+    constexpr float kCjFitTolerance = 0.025f;   // 中位误差（米），与生成器的 FIT_TOL 一致
+
+    struct CjPartDat
+    {
+        std::string name;
+        unsigned int key = 0;
+        PhysicsDat dat;
+        int moving = 0;
+        int pairs[6][2] = {};     // 用于粗筛的远端顶点对
+    };
+
+    std::vector<CjPartDat> g_cjParts;
+    bool g_cjPartsScanned = false;
+    std::map<std::uint64_t, PhysicsDat> g_cjDatCache;   // 网格坐标哈希 -> 合成结果
+
+    void LoadCjPartDats()
+    {
+        if (g_cjPartsScanned) return;
+        g_cjPartsScanned = true;
+
+        const std::string dir = GetDatDirectory() + "cj\\";
+
+        WIN32_FIND_DATAA fd{};
+        HANDLE h = FindFirstFileA((dir + "*.dat").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+
+        do
+        {
+            CjPartDat part;
+            std::string file = fd.cFileName;
+            part.name = file.substr(0, file.size() - 4);
+
+            if (!LoadDatFile(dir + file, part.dat) || part.dat.count < 8) continue;
+
+            for (const auto& c : part.dat.colors)
+            {
+                VertexPhysParams vp;
+                if (ClassifyVertexColor(c, vp) && vp.type != PhysType::Rigid) ++part.moving;
+            }
+
+            if (part.moving == 0) continue;
+
+            part.key = CKeyGen::GetUppercaseKey(part.name.c_str());
+
+            // 粗筛顶点对：每根轴的最小/最大顶点，再加两条对角
+            const auto& P = part.dat.positions;
+            int mn[3] = { 0, 0, 0 }, mx[3] = { 0, 0, 0 };
+
+            for (int i = 1; i < part.dat.count; ++i)
+            {
+                const float v[3] = { P[i].x, P[i].y, P[i].z };
+
+                for (int a = 0; a < 3; ++a)
+                {
+                    const float vmn[3] = { P[mn[a]].x, P[mn[a]].y, P[mn[a]].z };
+                    const float vmx[3] = { P[mx[a]].x, P[mx[a]].y, P[mx[a]].z };
+                    if (v[a] < vmn[a]) mn[a] = i;
+                    if (v[a] > vmx[a]) mx[a] = i;
+                }
+            }
+
+            const int pairs[6][2] = {
+                { mn[0], mx[0] }, { mn[1], mx[1] }, { mn[2], mx[2] },
+                { mn[0], mx[2] }, { mn[2], mx[1] }, { 0, part.dat.count - 1 } };
+
+            std::memcpy(part.pairs, pairs, sizeof(pairs));
+
+            g_cjParts.push_back(std::move(part));
+        } while (FindNextFileA(h, &fd));
+
+        FindClose(h);
+
+        std::ostringstream oss;
+        oss << "[CjDat] " << g_cjParts.size() << " moving part(s) in " << dir;
+        ModLog(oss.str());
+    }
+
+    // 部件段 part -> 网格 [offset, offset+n) 的仿射拟合中位误差（米）
+    float CjFitError(const PhysicsDat& part, const RwV3d* verts, int offset)
+    {
+        const int n = part.count;
+        const int step = std::max(1, n / 200);   // 抽样 ~200 个点足够
+
+        double ata[4][4] = {};
+        double atq[4][3] = {};
+
+        for (int i = 0; i < n; i += step)
+        {
+            const RwV3d& p = part.positions[i];
+            const RwV3d& q = verts[offset + i];
+            const double a[4] = { p.x, p.y, p.z, 1.0 };
+            const double b[3] = { q.x, q.y, q.z };
+
+            for (int r = 0; r < 4; ++r)
+            {
+                for (int c = 0; c < 4; ++c) ata[r][c] += a[r] * a[c];
+                for (int c = 0; c < 3; ++c) atq[r][c] += a[r] * b[c];
+            }
+        }
+
+        // 解 4x4 正规方程（部分主元高斯消元），三个右端同时解
+        double m[4][7];
+
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int c = 0; c < 4; ++c) m[r][c] = ata[r][c];
+            for (int c = 0; c < 3; ++c) m[r][4 + c] = atq[r][c];
+        }
+
+        for (int col = 0; col < 4; ++col)
+        {
+            int piv = col;
+            for (int r = col + 1; r < 4; ++r)
+                if (std::fabs(m[r][col]) > std::fabs(m[piv][col])) piv = r;
+
+            if (std::fabs(m[piv][col]) < 1e-12) return 1e9f;   // 退化（点共面等）
+
+            if (piv != col)
+                for (int c = 0; c < 7; ++c) std::swap(m[piv][c], m[col][c]);
+
+            for (int r = 0; r < 4; ++r)
+            {
+                if (r == col) continue;
+                const double f = m[r][col] / m[col][col];
+                for (int c = col; c < 7; ++c) m[r][c] -= f * m[col][c];
+            }
+        }
+
+        double X[4][3];
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 3; ++c) X[r][c] = m[r][4 + c] / m[r][r];
+
+        std::vector<float> err;
+        err.reserve(static_cast<size_t>(n / step + 1));
+
+        for (int i = 0; i < n; i += step)
+        {
+            const RwV3d& p = part.positions[i];
+            const RwV3d& q = verts[offset + i];
+            const double a[4] = { p.x, p.y, p.z, 1.0 };
+
+            double d2 = 0.0;
+            const double qq[3] = { q.x, q.y, q.z };
+
+            for (int c = 0; c < 3; ++c)
+            {
+                double v = 0.0;
+                for (int r = 0; r < 4; ++r) v += a[r] * X[r][c];
+                d2 += (v - qq[c]) * (v - qq[c]);
+            }
+
+            err.push_back(static_cast<float>(std::sqrt(d2)));
+        }
+
+        std::nth_element(err.begin(), err.begin() + err.size() / 2, err.end());
+        return err[err.size() / 2];
+    }
+
+    // 在 verts 里找 part 所在段的起点；返回 -1 表示没找到
+    int CjFindPart(const CjPartDat& part, const RwV3d* verts, int vertexCount, float& outErr)
+    {
+        const int n = part.dat.count;
+        const auto& P = part.dat.positions;
+
+        float pd[6];
+
+        for (int k = 0; k < 6; ++k)
+        {
+            const RwV3d& a = P[part.pairs[k][0]];
+            const RwV3d& b = P[part.pairs[k][1]];
+            pd[k] = std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+        }
+
+        int best = -1;
+        float bestErr = kCjFitTolerance;
+
+        for (int o = 0; o + n <= vertexCount; ++o)
+        {
+            bool ok = true;
+
+            for (int k = 0; k < 6 && ok; ++k)
+            {
+                const RwV3d& a = verts[o + part.pairs[k][0]];
+                const RwV3d& b = verts[o + part.pairs[k][1]];
+                const float gd = std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+
+                // 体型形变是厘米级 + 比例级的：给足余量，真正的判定交给仿射拟合
+                ok = std::fabs(gd - pd[k]) <= 0.06f + 0.20f * pd[k];
+            }
+
+            if (!ok) continue;
+
+            const float e = CjFitError(part.dat, verts, o);
+
+            if (e < bestErr)
+            {
+                bestErr = e;
+                best = o;
+            }
+        }
+
+        outErr = bestErr;
+        return best;
+    }
+
+    // 为当前 CJ 网格合成 dat；没有任何部件对上则返回 false
+    bool ComposeCjDat(const RwV3d* verts, int vertexCount, PhysicsDat& out)
+    {
+        LoadCjPartDats();
+        if (g_cjParts.empty() || !verts || vertexCount <= 0) return false;
+
+        // 当前穿着的部件（读不到时退回"所有部件都试"）
+        std::set<unsigned int> worn;
+
+        if (CPlayerPed* pl = FindPlayerPed(-1))
+        {
+            if (pl->m_pPlayerData && pl->m_pPlayerData->m_pPedClothesDesc)
+            {
+                for (unsigned int k : pl->m_pPlayerData->m_pPedClothesDesc->m_anModelKeys)
+                    if (k) worn.insert(k);
+            }
+        }
+
+        std::vector<const CjPartDat*> tryParts;
+
+        for (const auto& p : g_cjParts)
+            if (worn.count(p.key)) tryParts.push_back(&p);
+
+        if (tryParts.empty())
+            for (const auto& p : g_cjParts) tryParts.push_back(&p);
+
+        out = PhysicsDat{};
+        out.loaded = true;
+        out.count = vertexCount;
+        out.colors.assign(static_cast<size_t>(vertexCount), RwRGBA{ 255, 255, 255, 255 });
+        out.positions.assign(verts, verts + vertexCount);
+
+        std::vector<char> used(static_cast<size_t>(vertexCount), 0);
+        std::ostringstream report;
+        int placed = 0;
+
+        for (const CjPartDat* p : tryParts)
+        {
+            if (p->dat.count > vertexCount) continue;
+
+            float err = 0.0f;
+            const int o = CjFindPart(*p, verts, vertexCount, err);
+
+            if (o < 0)
+            {
+                if (!worn.empty()) report << " " << p->name << "=nofit";
+                continue;
+            }
+
+            bool overlap = false;
+            for (int i = 0; i < p->dat.count && !overlap; ++i) overlap = used[o + i] != 0;
+            if (overlap) continue;
+
+            for (int i = 0; i < p->dat.count; ++i)
+            {
+                out.colors[o + i] = p->dat.colors[i];
+                used[o + i] = 1;
+            }
+
+            ++placed;
+            report << " " << p->name << "@" << o << "(" << std::fixed << std::setprecision(1)
+                   << err * 100.0f << "cm)";
+        }
+
+        std::ostringstream oss;
+        oss << "[CjDat] verts=" << vertexCount << " worn=" << worn.size()
+            << " placed=" << placed << report.str();
+        ModLog(oss.str());
+
+        return placed > 0;
+    }
+
+    // CJ 旧流程的 dump dat（player_<顶点数>.dat）：只接受顶点数完全一致、包围盒也对得上的，
+    // 绝不退回"最接近的顶点数 + 坐标匹配"（那会把别的衣服的布料涂上来）
+    bool LoadLegacyCjDat(const std::string& name, int vertexCount, const RwV3d* verts, PhysicsDat& out)
+    {
+        if (name.empty()) return false;
+
+        const std::string path = GetDatDirectory() + name + "_" + std::to_string(vertexCount) + ".dat";
+
+        PhysicsDat dat;
+        if (!LoadDatFile(path, dat) || dat.count != vertexCount) return false;
+
+        if (dat.hasBbox && verts)
+        {
+            RwV3d mn = verts[0], mx = verts[0];
+
+            for (int i = 1; i < vertexCount; ++i)
+            {
+                mn.x = std::min(mn.x, verts[i].x); mx.x = std::max(mx.x, verts[i].x);
+                mn.y = std::min(mn.y, verts[i].y); mx.y = std::max(mx.y, verts[i].y);
+                mn.z = std::min(mn.z, verts[i].z); mx.z = std::max(mx.z, verts[i].z);
+            }
+
+            const float score =
+                std::fabs(mn.x - dat.bboxMin.x) + std::fabs(mn.y - dat.bboxMin.y) + std::fabs(mn.z - dat.bboxMin.z) +
+                std::fabs(mx.x - dat.bboxMax.x) + std::fabs(mx.y - dat.bboxMax.y) + std::fabs(mx.z - dat.bboxMax.z);
+
+            if (score > 0.30f)
+            {
+                ModLog("[CjDat] " + path + " has the same vertex count but a different shape -> ignored");
+                return false;
+            }
+        }
+
+        out = std::move(dat);
+        ModLog("[CjDat] legacy dump dat " + path);
+        return true;
+    }
+
+    const PhysicsDat* GetPlayerDat(int vertexCount, const RwV3d* verts)
+    {
+        // 按网格坐标哈希缓存：顶点数相同的两套衣服不会再共用一份结果
+        std::uint64_t h = 1469598103934665603ull ^ static_cast<std::uint64_t>(vertexCount);
+
+        if (verts)
+        {
+            const auto* bytes = reinterpret_cast<const unsigned char*>(verts);
+            const size_t len = sizeof(RwV3d) * static_cast<size_t>(vertexCount);
+
+            for (size_t i = 0; i < len; ++i)
+                h = (h ^ bytes[i]) * 1099511628211ull;
+        }
+
+        auto it = g_cjDatCache.find(h);
+        if (it != g_cjDatCache.end())
+            return it->second.loaded ? &it->second : nullptr;
+
+        std::string name;
+        for (const auto& entry : g_whitelistIds)
+            if (entry.second == kPlayerModelId) { name = entry.first; break; }
+
+        PhysicsDat dat;
+
+        if (!ComposeCjDat(verts, vertexCount, dat) &&
+            !LoadLegacyCjDat(name, vertexCount, verts, dat))
+        {
+            dat = PhysicsDat{};   // loaded=false：记住"这套衣服没有物理"
+        }
+
+        auto& slot = g_cjDatCache[h];
+        slot = std::move(dat);
+        return slot.loaded ? &slot : nullptr;
+    }
+
     // 按 (模型, 顶点数) 取 dat：
+    //   0) CJ（模型 0）走上面的按部件合成（GetPlayerDat）
     //   1) 先找 <model>.dat（单部件模型）
     //   2) 再找 <model>\*.dat（多部件模型：车辆等），选顶点数匹配的那个
     const PhysicsDat* GetPhysicsDat(int modelId, int vertexCount, const RwV3d* verts)
     {
+        if (modelId == kPlayerModelId)
+            return GetPlayerDat(vertexCount, verts);
+
         const std::uint64_t key =
             (static_cast<std::uint64_t>(modelId) << 32) |
             static_cast<std::uint32_t>(vertexCount);
@@ -2431,6 +3055,29 @@ bool  g_datOnly = true;      // true = 只读外部 .dat，忽略模型自带顶
 
                 if (key == "worldradius")
                     g_worldRadius = std::clamp(static_cast<float>(atof(value.c_str())), 0.5f, 20.0f);
+                // ---- 性能 / LOD（2026-12-11）----
+                else if (key == "lodfull")
+                    g_lodFullDist = std::clamp(static_cast<float>(atof(value.c_str())), 0.0f, 500.0f);
+                else if (key == "lodhalf")
+                    g_lodHalfDist = std::clamp(static_cast<float>(atof(value.c_str())), 0.0f, 500.0f);
+                else if (key == "lodfar")
+                    g_lodFarDist = std::clamp(static_cast<float>(atof(value.c_str())), 0.0f, 500.0f);
+                else if (key == "offscreenfreeze")
+                    g_offscreenFreeze = (atoi(value.c_str()) != 0);
+                else if (key == "maxfullrigs")
+                    g_maxFullRigs = std::clamp(atoi(value.c_str()), 0, 128);
+                else if (key == "createdist")
+                    g_createDist = std::clamp(static_cast<float>(atof(value.c_str())), 1.0f, 500.0f);
+                else if (key == "maxcreates")
+                    g_maxCreatesPerFrame = std::clamp(atoi(value.c_str()), 1, 64);
+                else if (key == "lodmiditers")
+                    g_lodMidIters = std::clamp(atoi(value.c_str()), 1, 64);
+                else if (key == "lodfariters")
+                    g_lodFarIters = std::clamp(atoi(value.c_str()), 1, 64);
+                else if (key == "farcollide")
+                    g_farCollide = (atoi(value.c_str()) != 0);
+                else if (key == "physthreads")
+                    g_physThreads = std::clamp(atoi(value.c_str()), 0, 16);
                 else if (key == "interactradius")
                     g_interactRadius = std::clamp(static_cast<float>(atof(value.c_str())), 1.0f, 50.0f);
                 else if (key == "maxinstances")
@@ -3141,7 +3788,7 @@ bool  g_datOnly = true;      // true = 只读外部 .dat，忽略模型自带顶
     }
 
     template <typename PoolType>
-    void CollectFromPool(PoolType* pool, std::vector<Candidate>& out)
+    void CollectFromPool(PoolType* pool, int poolKind, std::vector<Candidate>& out)
     {
         if (!pool) return;
 
@@ -3154,7 +3801,13 @@ bool  g_datOnly = true;      // true = 只读外部 .dat，忽略模型自带顶
             CollectFromEntity(entity, out);
 
             for (size_t k = before; k < out.size(); ++k)
+            {
                 out[k].modelIndex = entity->m_nModelIndex;
+                out[k].poolKind   = poolKind;
+                out[k].slot       = i;
+                out[k].slotId     = pool->GetIdAt(i);
+                out[k].rwObject   = entity->m_pRwObject;
+            }
         }
     }
 
@@ -3782,6 +4435,143 @@ bool  g_datOnly = true;      // true = 只读外部 .dat，忽略模型自带顶
         ModLog("[CjParts] changed -> " + path);
     }
 
+// ------------------------------------------------------------
+// 阶段 C（主线程）：写回几何体 + 诊断 + 把 ped rig 的骨胶囊注册成世界障碍
+// ------------------------------------------------------------
+static void FinishRigAfterStep(const StepJob& job)
+{
+    GeometryPhysics& rig = job.entry->rig;
+
+    const double perfApply0 = PerfMs();
+    ApplyGeometryPhysics(rig, job.atomic);
+    g_perfApplyMs += PerfMs() - perfApply0;
+
+        // ------------------------------------------------------------
+        // [BodyDiag] Body（R=0xC0）分组诊断（每 300 帧，写主日志）
+        //
+        // 存在的意义：Body 抖动的位移是"每组一个刚性 offset"，
+        // 所以只要 groups 少、或者各组 offset 相同，左胸/右胸/腹
+        // 就会往同一个方向抖。这里直接把组数和各组的 offset 打出来。
+        // ------------------------------------------------------------
+        if (rig.bodyCount > 0 && (g_frameCounter % 300) == 0)
+        {
+            std::ostringstream bd;
+            bd << std::fixed << std::setprecision(4);
+            bd << "[BodyDiag] modelId=" << job.modelIndex
+               << " body=" << rig.bodyCount
+               << " groups=" << rig.bodyGroups.size();
+
+            int shown = 0;
+
+            for (const auto& kv : rig.bodyGroups)
+            {
+                if (shown++ >= 6) break;
+
+                bd << " g" << kv.first
+                   << "(" << kv.second.offset.x
+                   << "," << kv.second.offset.y
+                   << "," << kv.second.offset.z << ")";
+            }
+
+            ModLog(bd.str());
+        }
+
+        // [HairSwing] 每 300 帧：头发粒子离锚点的平均/最大距离
+        if (rig.hairCount > 0 && (g_frameCounter % 300) == 0)
+        {
+            float sum = 0.0f, mx = 0.0f;
+            int   n = 0, pinned = 0;
+
+            for (const auto& hp : rig.particles)
+            {
+                if (static_cast<PhysType>(hp.typeU32) != PhysType::Hair) continue;
+
+                const float dx = hp.posWorld.x - hp.anchorWorld.x;
+                const float dy = hp.posWorld.y - hp.anchorWorld.y;
+                const float dz = hp.posWorld.z - hp.anchorWorld.z;
+
+                const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+                sum += d;
+                if (d > mx) mx = d;
+                if (!hp.pins.empty()) ++pinned;
+                ++n;
+            }
+
+            if (n > 0)
+            {
+                std::ostringstream sw;
+                sw << std::fixed << std::setprecision(1);
+                sw << "[HairSwing] modelId=" << job.modelIndex
+                   << " n=" << n << " pinned=" << pinned
+                   << " meanLag=" << (sum / n * 1000.0f) << "mm"
+                   << " maxLag=" << (mx * 1000.0f) << "mm";
+                ModLog(sw.str());
+            }
+        }
+
+        // ------------------------------------------------------------
+        // 人物骨胶囊 -> 世界障碍（2026-11-23 09:2x）
+        // "人推车布不明显"的根因是人物 col model 只有一个粗盒；
+        // 把 ped rig 本帧的 22 根骨胶囊注册出去，别的 rig 的布料
+        // 撞到的就是**真实人形**。胶囊在 Step 之后才有本帧世界位置。
+        // ------------------------------------------------------------
+        if (!rig.colliders.empty() && job.entity)
+        {
+            static std::vector<WorldCapsule> s_capBuf;
+            s_capBuf.clear();
+
+            for (const auto& c : rig.colliders)
+            {
+                if (c.radius <= 0.0f) continue;
+
+                WorldCapsule w;
+                w.ax = c.aWorld.x; w.ay = c.aWorld.y; w.az = c.aWorld.z;
+                w.bx = c.bWorld.x; w.by = c.bWorld.y; w.bz = c.bWorld.z;
+                w.radius = c.radius;
+                w.vx = 0.0f; w.vy = 0.0f; w.vz = 0.0f;
+                w.modelId = job.modelIndex;
+
+                s_capBuf.push_back(w);
+            }
+
+            WorldCollision_SetEntityCapsules(
+                job.entity,
+                s_capBuf.empty() ? nullptr : s_capBuf.data(),
+                static_cast<int>(s_capBuf.size()));
+        }
+}
+
+// ------------------------------------------------------------
+// 冻结的 rig 恢复时：把所有"世界空间历史状态"整体平移 move。
+// 只补平移（实体位移占绝大部分）；剩下的旋转差由求解器自己收敛。
+// ------------------------------------------------------------
+static void ShiftRigState(GeometryPhysics& rig, const RwV3d& move)
+{
+    if (move.x == 0.0f && move.y == 0.0f && move.z == 0.0f) return;
+
+    auto add = [&move](RwV3d& v) { v.x += move.x; v.y += move.y; v.z += move.z; };
+
+    for (auto& p : rig.particles)
+    {
+        add(p.posWorld);
+        add(p.prevWorld);
+        add(p.anchorWorld);
+        add(p.anchorPrevWorld);
+    }
+
+    for (auto& c : rig.colliders)
+    {
+        add(c.aWorld);
+        add(c.bWorld);
+        add(c.aPrevWorld);
+        add(c.bPrevWorld);
+    }
+
+    for (auto& kv : rig.bodyGroups)
+        add(kv.second.prev);
+}
+
 void UpdateEntityPhysics(float deltaTime)
 {
     if (!g_configLoaded)
@@ -3841,7 +4631,13 @@ void UpdateEntityPhysics(float deltaTime)
     g_worldCollideFn = &WorldCollideThunk;
 
     // 所有人物的骨胶囊（不只白名单模型）——布料撞"真实人形"的前提
-    RegisterAllPedCapsules();
+    // 2026-12-11：没有任何 rig / 地图实例时没人用这些胶囊，直接跳过（300 人时省掉整池遍历）
+    // 每帧一次：人/车/物件快照（位置、速度、包围半径）+ 过期胶囊清理。
+    // 之后所有 Collect 都只在这个快照里做距离筛选，不再各自遍历三个池。
+    WorldCollision_BeginFrame();
+
+    if (!g_entries.empty() || !g_mapInstances.empty())
+        RegisterAllPedCapsules();
 
     // 地图物件逐实例物理：用玩家位置驱动
     // 避免"玩家没有物理头发时地图物件也不动"的问题
@@ -3889,9 +4685,9 @@ void UpdateEntityPhysics(float deltaTime)
             InstallClothesHook();
 
         g_candidates.clear();
-        CollectFromPool(CPools::ms_pPedPool, g_candidates);
-        CollectFromPool(CPools::ms_pVehiclePool, g_candidates);
-        CollectFromPool(CPools::ms_pObjectPool, g_candidates);
+        CollectFromPool(CPools::ms_pPedPool, 0, g_candidates);
+        CollectFromPool(CPools::ms_pVehiclePool, 1, g_candidates);
+        CollectFromPool(CPools::ms_pObjectPool, 2, g_candidates);
 
         // ------------------------------------------------------------
         // 手持武器（2026-11-23 17:0x）
@@ -3909,6 +4705,9 @@ void UpdateEntityPhysics(float deltaTime)
                 std::vector<Candidate>* out;
                 int      modelIndex;
                 CEntity* owner;
+                int      slot;
+                unsigned char slotId;
+                RwObject* weaponObject;
             };
 
             for (int i = 0; i < CPools::ms_pPedPool->m_nSize; ++i)
@@ -3925,7 +4724,8 @@ void UpdateEntityPhysics(float deltaTime)
 
                 RpClump* clump = reinterpret_cast<RpClump*>(ped->m_pWeaponObject);
 
-                WeaponCtx wctx{ &g_candidates, wi->m_nModelId, ped };
+                WeaponCtx wctx{ &g_candidates, wi->m_nModelId, ped,
+                                i, CPools::ms_pPedPool->GetIdAt(i), ped->m_pWeaponObject };
 
                 RpClumpForAllAtomics(clump,
                     [](RpAtomic* atomic, void* data) -> RpAtomic*
@@ -3937,6 +4737,11 @@ void UpdateEntityPhysics(float deltaTime)
                         cand.atomic     = atomic;
                         cand.modelIndex = c->modelIndex;
                         cand.entity     = c->owner;
+                        cand.poolKind   = 0;
+                        cand.slot       = c->slot;
+                        cand.slotId     = c->slotId;
+                        cand.rwObject   = c->weaponObject;
+                        cand.weapon     = true;
 
                         c->out->push_back(cand);
                         return atomic;
@@ -3945,14 +4750,21 @@ void UpdateEntityPhysics(float deltaTime)
             }
         }
 
-        for (auto it = g_entries.begin(); it != g_entries.end();)
+        // 2026-12-11：以前是 entries × candidates 的 any_of（128 × ~1000），改成哈希集合
         {
-            const bool alive = std::any_of(g_candidates.begin(), g_candidates.end(),
-                [&](const Candidate& c) { return c.atomic == it->first; });
+            std::unordered_set<RpAtomic*> aliveSet;
+            aliveSet.reserve(g_candidates.size() * 2);
+            for (const Candidate& c : g_candidates) aliveSet.insert(c.atomic);
 
-            if (!alive) it = g_entries.erase(it);
-            else        ++it;
+            for (auto it = g_entries.begin(); it != g_entries.end();)
+            {
+                if (aliveSet.find(it->first) == aliveSet.end()) it = g_entries.erase(it);
+                else                                             ++it;
+            }
         }
+
+        // 拒绝缓存每次重扫清空：白名单 / dat 解析结果可能变了，给它们一次重新判断的机会
+        g_rejected.clear();
 
         if (g_frameCounter <= 120 || (g_frameCounter % 600) == 0)
         {
@@ -3965,13 +4777,95 @@ void UpdateEntityPhysics(float deltaTime)
         }
     }
 
-    for (const Candidate& candidate : g_candidates)
+    // ------------------------------------------------------------
+    // LOD 预处理（2026-12-11 性能：300 人场景）
+    //
+    // 以距离相机为准。先找出"最近的 maxfullrigs 个 rig"的距离阈值：
+    // 超出阈值的 rig 即使在 lodfull 内也降为半速，保证全速步进的数量有上限。
+    // ------------------------------------------------------------
+    const CVector camPos = TheCamera.GetPosition();
+    CPlayerPed* const lodPlayer = FindPlayerPed(-1);
+
+    auto distSqToCam = [&](const Candidate& c) -> float
+    {
+        CVector p;
+
+        if (c.entity)
+        {
+            p = c.entity->GetPosition();
+        }
+        else
+        {
+            const RwMatrix* m = GetAnchorLTM(c.atomic);
+            if (!m) return 0.0f;
+            p = CVector(m->pos.x, m->pos.y, m->pos.z);
+        }
+
+        const CVector d = p - camPos;
+        return d.x * d.x + d.y * d.y + d.z * d.z;
+    };
+
+    float fullDistSqThisFrame = g_lodFullDist * g_lodFullDist;
+
+    if (g_maxFullRigs > 0 && static_cast<int>(g_entries.size()) > g_maxFullRigs)
+    {
+        static std::vector<float> s_dists;
+        s_dists.clear();
+
+        for (const Candidate& c : g_candidates)
+        {
+            if (!c.atomic || c.entity == lodPlayer) continue;
+            if (g_entries.find(c.atomic) == g_entries.end()) continue;
+            if (!CandidateStillValid(c)) continue;   // 主循环里会把它清掉
+
+            const float d2 = distSqToCam(c);
+            if (d2 <= fullDistSqThisFrame) s_dists.push_back(d2);
+        }
+
+        if (static_cast<int>(s_dists.size()) > g_maxFullRigs)
+        {
+            std::nth_element(s_dists.begin(), s_dists.begin() + (g_maxFullRigs - 1), s_dists.end());
+            fullDistSqThisFrame = s_dists[g_maxFullRigs - 1];
+        }
+    }
+
+    int createdThisFrame = 0;
+    int lodFull = 0, lodReduced = 0, lodFrozen = 0;
+    std::unordered_set<CEntity*> posedThisFrame;   // 同一 ped 多个 atomic 只 UpdateRpHAnim 一次
+
+    for (Candidate& candidate : g_candidates)
     {
         RpAtomic* atomic = candidate.atomic;
         if (!atomic) continue;
 
+        // 实体已删除 / 槽位被复用 / 换了模型或武器：atomic 很可能已经被释放。
+        // 不再碰它；对应的 rig 立刻丢掉（否则新 atomic 恰好分配到同一地址时，
+        // 下面的 "reattach" 会把已释放的克隆挂上去）。候选本身作废到下次重扫。
+        if (!CandidateStillValid(candidate))
+        {
+            auto dead = g_entries.find(atomic);
+            if (dead != g_entries.end() && dead->second.lastQueuedFrame != g_frameCounter)
+                g_entries.erase(dead);
+
+            g_rejected.erase(atomic);
+            candidate.atomic = nullptr;
+            candidate.entity = nullptr;
+            continue;
+        }
+
         RpGeometry* current = RpAtomicGetGeometry(atomic);
         if (!current) continue;
+
+        // 已确认不需要物理、且几何体没变：直接跳过（不再每帧查 dat / 标记色 / 拼日志字符串）
+        {
+            auto rj = g_rejected.find(atomic);
+
+            if (rj != g_rejected.end())
+            {
+                if (rj->second == current) continue;
+                g_rejected.erase(rj);
+            }
+        }
 
         auto it = g_entries.find(atomic);
 
@@ -3979,91 +4873,169 @@ void UpdateEntityPhysics(float deltaTime)
         {
             if (it->second.clone == current)
             {
-                GeometryPhysics& rig = it->second.rig;
+                Entry& entry = it->second;
+                GeometryPhysics& rig = entry.rig;
 
                 if (rig.initialized)
                 {
-                    // 注意顺序：UpdateMapInstances 内部会对每个地图实例调用
-                    // WorldCollision_Collect，清空并重写全局碰撞缓存。
-                    // 如果先给当前实体 Collect，数据会被地图实例冲掉，
-                    // 车辆/人物布料就会拿到"最后一个地图实例周围"的碰撞，
-                    // 表现为车辆布料跟人物和地图都没有碰撞。
+                    // ------------------------------------------------------------
+                    // LOD 决策：冻结 / 每 N 帧步进一次
+                    //
+                    // 冻结或跳帧时 **不写回**：Apply 写进去的是骨骼/局部空间的形变，
+                    // 蒙皮照常把它带着走，所以看起来只是"布料暂时不动"，不会脱离身体。
+                    // ------------------------------------------------------------
+                    const bool isPlayer = (candidate.entity != nullptr && candidate.entity == lodPlayer);
+                    const float d2 = distSqToCam(candidate);
+
+                    bool freeze = false;
+                    int  interval = 1;
+
+                    if (!isPlayer)
+                    {
+                        if (g_offscreenFreeze && candidate.entity && !candidate.entity->GetIsOnScreen())
+                            freeze = true;
+                        else if (d2 > g_lodFarDist * g_lodFarDist)
+                            freeze = true;
+                        else if (d2 > g_lodHalfDist * g_lodHalfDist)
+                            interval = 4;
+                        else if (d2 > fullDistSqThisFrame)
+                            interval = 2;
+                    }
+
+                    const CVector entPos = candidate.entity
+                        ? candidate.entity->GetPosition() : CVector(0.0f, 0.0f, 0.0f);
+
+                    if (freeze)
+                    {
+                        if (!entry.frozen)
+                        {
+                            entry.frozen = true;
+                            entry.frozenPos = entPos;
+                        }
+
+                        entry.pendingDt = 0.0f;
+                        ++lodFrozen;
+                        continue;
+                    }
+
+                    if (entry.frozen)
+                    {
+                        // 恢复：实体在冻结期间可能走了好几米。把粒子 / 锚点 / 胶囊的
+                        // "上一帧"状态整体平移过去，否则第一帧会被当成巨大速度甩出去。
+                        entry.frozen = false;
+
+                        if (candidate.entity)
+                        {
+                            const CVector mv = entPos - entry.frozenPos;
+                            ShiftRigState(rig, { mv.x, mv.y, mv.z });
+                        }
+
+                        entry.skipCounter = interval;   // 恢复的这一帧立即步进
+                        entry.pendingDt = 0.0f;
+                    }
+
+                    entry.pendingDt += deltaTime;
+
+                    if (++entry.skipCounter < interval)
+                    {
+                        ++lodReduced;
+                        continue;
+                    }
+
+                    entry.skipCounter = 0;
+
+                    const float stepDt = std::min(entry.pendingDt, 1.0f / 20.0f);
+                    entry.pendingDt = 0.0f;
+
+                    if (interval == 1) ++lodFull; else ++lodReduced;
+
+                    // ============================================================
+                    // 阶段 A（主线程）：碰撞收集 + 骨架同步。
+                    // 收集结果写进本 rig 自己的碰撞上下文，步进放到循环结束后并行做。
+                    //
+                    // 2026-12-11：以前这里对**每个 rig** 再调一次 UpdateMapInstances /
+                    // UpdateMapPhysics —— 地图实例每帧被扫描+碰撞收集+步进 (rig 数 + 1) 次，
+                    // 既是最大的性能黑洞，也让旗子在 rig 多时摆得更快。
+                    // 地图更新已经在函数开头做过一次，这里不再调用。
+                    // ============================================================
+                    if (entry.lastQueuedFrame == g_frameCounter) continue;   // 同一 atomic 重复出现
+
+                    if (!entry.ctx) entry.ctx.reset(WorldCollision_CreateContext());
+                    WorldCollision_BindContext(entry.ctx.get());
+
                     const RwMatrix* ltm = GetAnchorLTM(atomic);
                     if (ltm)
                     {
-                        if (g_mapConvert)
-                            UpdateMapInstances(ltm->pos, deltaTime);
-                        else
-                            UpdateMapPhysics(ltm->pos, deltaTime);
-
-                        // 地图实例更新完之后，再为当前实体重新收集碰撞。
-                        // 半径至少覆盖该原子自己的包围球：飞机/长车的布料
-                        // 可能离 clump 根节点很远，固定 2.5m 会漏掉它周围的对象。
-                        const float collectRadius =
-                            std::max(g_worldRadius, rig.boundingRadius + 0.5f)
-                            + g_collideRadiusExtra;
-
-                        // 传 owner：Collision 里按实体指针判断"自己"。
-                        // **载具包含自己**（车体就是 col model，不包含则车上的布直接穿车身），
-                        // 人物排除自己（身体由骨胶囊代表）。
-                        const bool ownerIsVehicle =
-                            (candidate.entity != nullptr &&
-                             candidate.entity->m_nType == ENTITY_TYPE_VEHICLE);
-
-                        const bool includeSelf = ownerIsVehicle && g_selfCollide;
-
                         const double perfCollect0 = PerfMs();
-                        WorldCollision_Collect(ltm->pos, collectRadius, candidate.entity,
-                                               includeSelf);
 
-                        // ------------------------------------------------------------
-                        // CObject 自身碰撞（ini: objselfcol，默认 1）
-                        //
-                        // 只加"碰撞体"：col 球 + col 盒 + col 三角面（.col 里支持的），
-                        // **不加渲染网格** ⇒ 不需要 vertexToParticle 掩码/法线翻转。
-                        // 以前物件 owner 走 includeSelf=false，自己的 col 从来没进过
-                        // 障碍表，挂在物件上的布会直接穿过它自己。
-                        // ------------------------------------------------------------
-                        if (g_objSelfCol && candidate.entity &&
-                            candidate.entity->m_nType == ENTITY_TYPE_OBJECT)
+                        if (interval >= 4 && !g_farCollide)
                         {
-                            WorldColModelInfo ci{};
+                            // 1/4 速的远处 rig：只碰地面（ini farcollide=1 恢复完整收集）
+                            WorldCollision_CollectGroundOnly(ltm->pos);
+                        }
+                        else
+                        {
+                            // 为当前实体收集碰撞。
+                            // 半径至少覆盖该原子自己的包围球：飞机/长车的布料
+                            // 可能离 clump 根节点很远，固定 2.5m 会漏掉它周围的对象。
+                            const float collectRadius =
+                                std::max(g_worldRadius, rig.boundingRadius + 0.5f)
+                                + g_collideRadiusExtra;
 
-                            const int ownAdded = WorldCollision_AddEntityOwnColModel(
-                                candidate.entity, ltm->pos, collectRadius, &ci,
-                                g_objSelfMargin);
+                            // 传 owner：Collision 里按实体指针判断"自己"。
+                            // **载具包含自己**（车体就是 col model，不包含则车上的布直接穿车身），
+                            // 人物排除自己（身体由骨胶囊代表）。
+                            const bool ownerIsVehicle =
+                                (candidate.entity != nullptr &&
+                                 candidate.entity->m_nType == ENTITY_TYPE_VEHICLE);
 
-                            static std::set<int> s_objSelfLogged;
+                            const bool includeSelf = ownerIsVehicle && g_selfCollide;
 
-                            if (ownAdded > 0 &&
-                                s_objSelfLogged.find(candidate.modelIndex) == s_objSelfLogged.end())
+                            WorldCollision_Collect(ltm->pos, collectRadius, candidate.entity,
+                                                   includeSelf);
+
+                            // ------------------------------------------------------------
+                            // CObject 自身碰撞（ini: objselfcol，默认 1）
+                            //
+                            // 只加"碰撞体"：col 球 + col 盒 + col 三角面（.col 里支持的），
+                            // **不加渲染网格** ⇒ 不需要 vertexToParticle 掩码/法线翻转。
+                            // 以前物件 owner 走 includeSelf=false，自己的 col 从来没进过
+                            // 障碍表，挂在物件上的布会直接穿过它自己。
+                            // ------------------------------------------------------------
+                            if (g_objSelfCol && candidate.entity &&
+                                candidate.entity->m_nType == ENTITY_TYPE_OBJECT)
                             {
-                                s_objSelfLogged.insert(candidate.modelIndex);
+                                WorldColModelInfo ci{};
 
-                                std::ostringstream sc;
-                                sc << "[ObjSelfCol] modelId=" << candidate.modelIndex
-                                   << " added=" << ownAdded
-                                   << " spheres=" << ci.spheres
-                                   << " boxes=" << ci.boxes
-                                   << " tris=" << ci.tris;
-                                ModLog(sc.str());
+                                const int ownAdded = WorldCollision_AddEntityOwnColModel(
+                                    candidate.entity, ltm->pos, collectRadius, &ci,
+                                    g_objSelfMargin);
+
+                                static std::set<int> s_objSelfLogged;
+
+                                if (ownAdded > 0 &&
+                                    s_objSelfLogged.find(candidate.modelIndex) == s_objSelfLogged.end())
+                                {
+                                    s_objSelfLogged.insert(candidate.modelIndex);
+
+                                    std::ostringstream sc;
+                                    sc << "[ObjSelfCol] modelId=" << candidate.modelIndex
+                                       << " added=" << ownAdded
+                                       << " spheres=" << ci.spheres
+                                       << " boxes=" << ci.boxes
+                                       << " tris=" << ci.tris;
+                                    ModLog(sc.str());
+                                }
                             }
+
+                            // 三角面空间索引（收集完再建；Step 里只扫本格）
+                            WorldCollision_BuildTriangleGrid();
                         }
 
-                        // 三角面空间索引（收集完再建；Step 里只扫本格）
-                        WorldCollision_BuildTriangleGrid();
                         g_perfCollectMs += PerfMs() - perfCollect0;
                     }
 
-                    // 自身碰撞用的是骨骼胶囊：必须让骨架先刷到本帧，
-                    // 否则跑动时胶囊会落后一帧（见 SyncAnimPose 注释）
-                    if (!rig.colliders.empty() && candidate.entity)
-                    {
-                        SyncAnimPose(candidate.entity, atomic, candidate.modelIndex,
-                            static_cast<int>(rig.skinBoneCount));
-                    }
-
-                    // 自己物件网格的自适应 skin + 扫掠开关（对所有 rig 设一次，
+                    // 自己物件网格的自适应 skin + 扫掠开关（存进本 rig 的上下文；
                     // 没布料时 clothMeanEdge=0 → clamp 到 4cm，无副作用）
                     //
                     // skin 上限 8cm：车布边长可能到 30cm+，按 0.45×边长 算会到 12cm，
@@ -4072,108 +5044,39 @@ void UpdateEntityPhysics(float deltaTime)
                         std::clamp(0.45f * rig.clothMeanEdge, 0.04f, 0.08f));
                     WorldCollision_SetOwnColSweep(g_clothSweep ? 1 : 0);
 
-                    const double perfStep0 = PerfMs();
-                    StepGeometryPhysics(rig, atomic, deltaTime);
-                    g_perfStepMs += PerfMs() - perfStep0;
+                    WorldCollision_BindContext(nullptr);
 
-                    const double perfApply0 = PerfMs();
-                    ApplyGeometryPhysics(rig, atomic);
-                    g_perfApplyMs += PerfMs() - perfApply0;
-
-                    // ------------------------------------------------------------
-                    // [BodyDiag] Body（R=0xC0）分组诊断（每 300 帧，写主日志）
-                    //
-                    // 存在的意义：Body 抖动的位移是"每组一个刚性 offset"，
-                    // 所以只要 groups 少、或者各组 offset 相同，左胸/右胸/腹
-                    // 就会往同一个方向抖。这里直接把组数和各组的 offset 打出来。
-                    // ------------------------------------------------------------
-                    if (rig.bodyCount > 0 && (g_frameCounter % 300) == 0)
+                    // 自身碰撞用的是骨骼胶囊：必须让骨架先刷到本帧，
+                    // 否则跑动时胶囊会落后一帧（见 SyncAnimPose 注释）
+                    // 2026-12-11：CJ 等多 atomic 的 ped 以前每个 atomic 都重算一次整副骨架
+                    if (!rig.colliders.empty() && candidate.entity &&
+                        posedThisFrame.insert(candidate.entity).second)
                     {
-                        std::ostringstream bd;
-                        bd << std::fixed << std::setprecision(4);
-                        bd << "[BodyDiag] modelId=" << candidate.modelIndex
-                           << " body=" << rig.bodyCount
-                           << " groups=" << rig.bodyGroups.size();
-
-                        int shown = 0;
-
-                        for (const auto& kv : rig.bodyGroups)
-                        {
-                            if (shown++ >= 6) break;
-
-                            bd << " g" << kv.first
-                               << "(" << kv.second.offset.x
-                               << "," << kv.second.offset.y
-                               << "," << kv.second.offset.z << ")";
-                        }
-
-                        ModLog(bd.str());
+                        SyncAnimPose(candidate.entity, atomic, candidate.modelIndex,
+                            static_cast<int>(rig.skinBoneCount));
                     }
 
-                    // [HairSwing] 每 300 帧：头发粒子离锚点的平均/最大距离
-                    if (rig.hairCount > 0 && (g_frameCounter % 300) == 0)
-                    {
-                        float sum = 0.0f, mx = 0.0f;
-                        int   n = 0, pinned = 0;
+                    // 预热 RwFrame 的世界矩阵：RwFrameGetLTM 遇到脏帧会就地重算整条层级，
+                    // 那一步不能在多个工作线程里同时发生。这里在主线程先算好，
+                    // 之后到写回之前没有任何东西会再弄脏它们。
+                    if (RwFrame* af = RpAtomicGetFrame(atomic)) RwFrameGetLTM(af);
+                    if (RpClump* cl = RpAtomicGetClumpMacro(atomic))
+                        if (RwFrame* cf = RpClumpGetFrame(cl)) RwFrameGetLTM(cf);
 
-                        for (const auto& hp : rig.particles)
-                        {
-                            if (static_cast<PhysType>(hp.typeU32) != PhysType::Hair) continue;
+                    // 约束迭代按 LOD 降（远处看不出差别，迭代是步进里最贵的部分）
+                    rig.iterations = (interval == 1) ? entry.baseIterations
+                                   : (interval == 2) ? std::min(entry.baseIterations, g_lodMidIters)
+                                   :                   std::min(entry.baseIterations, g_lodFarIters);
 
-                            const float dx = hp.posWorld.x - hp.anchorWorld.x;
-                            const float dy = hp.posWorld.y - hp.anchorWorld.y;
-                            const float dz = hp.posWorld.z - hp.anchorWorld.z;
+                    entry.lastQueuedFrame = g_frameCounter;
 
-                            const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
-
-                            sum += d;
-                            if (d > mx) mx = d;
-                            if (!hp.pins.empty()) ++pinned;
-                            ++n;
-                        }
-
-                        if (n > 0)
-                        {
-                            std::ostringstream sw;
-                            sw << std::fixed << std::setprecision(1);
-                            sw << "[HairSwing] modelId=" << candidate.modelIndex
-                               << " n=" << n << " pinned=" << pinned
-                               << " meanLag=" << (sum / n * 1000.0f) << "mm"
-                               << " maxLag=" << (mx * 1000.0f) << "mm";
-                            ModLog(sw.str());
-                        }
-                    }
-
-                    // ------------------------------------------------------------
-                    // 人物骨胶囊 -> 世界障碍（2026-11-23 09:2x）
-                    // "人推车布不明显"的根因是人物 col model 只有一个粗盒；
-                    // 把 ped rig 本帧的 22 根骨胶囊注册出去，别的 rig 的布料
-                    // 撞到的就是**真实人形**。胶囊在 Step 之后才有本帧世界位置。
-                    // ------------------------------------------------------------
-                    if (!rig.colliders.empty() && candidate.entity)
-                    {
-                        static std::vector<WorldCapsule> s_capBuf;
-                        s_capBuf.clear();
-
-                        for (const auto& c : rig.colliders)
-                        {
-                            if (c.radius <= 0.0f) continue;
-
-                            WorldCapsule w;
-                            w.ax = c.aWorld.x; w.ay = c.aWorld.y; w.az = c.aWorld.z;
-                            w.bx = c.bWorld.x; w.by = c.bWorld.y; w.bz = c.bWorld.z;
-                            w.radius = c.radius;
-                            w.vx = 0.0f; w.vy = 0.0f; w.vz = 0.0f;
-                            w.modelId = candidate.modelIndex;
-
-                            s_capBuf.push_back(w);
-                        }
-
-                        WorldCollision_SetEntityCapsules(
-                            candidate.entity,
-                            s_capBuf.empty() ? nullptr : s_capBuf.data(),
-                            static_cast<int>(s_capBuf.size()));
-                    }
+                    StepJob job;
+                    job.entry      = &entry;
+                    job.atomic     = atomic;
+                    job.entity     = candidate.entity;
+                    job.modelIndex = candidate.modelIndex;
+                    job.dt         = stepDt;
+                    g_stepJobs.push_back(job);
                 }
                 continue;
             }
@@ -4181,7 +5084,17 @@ void UpdateEntityPhysics(float deltaTime)
             // 几何体被游戏换回/换掉（车辆重流式加载、损伤模型切换等）：
             // 只要顶点数一致，就把我们的克隆重新挂上去，保留 rig 状态，
             // 而不是销毁重建（那样物理会被反复清零）。
-            if (it->second.rig.initialized &&
+            //
+            // 2026-12-11：CJ 换衣服时游戏会给同一个 atomic 换上**新拼的**几何体。
+            // 新旧两套衣服顶点数恰好相同时，以前会把旧克隆挂回去 —— 画面上就是
+            // "换了衣服却还穿着旧的"。CJ 的几何体只被他自己的 atomic 引用，换成克隆后
+            // 源几何体就被释放了，新衣服的几何体可能分配在同一地址 —— 指针比较不可靠，
+            // 所以 CJ 一律不重挂：几何体一换就重建 rig（换装本来就该重建）。
+            const bool playerNewMesh =
+                candidate.entity != nullptr && candidate.entity == lodPlayer;
+
+            if (!playerNewMesh &&
+                it->second.rig.initialized &&
                 it->second.clone &&
                 RpGeometryGetNumVertices(current) ==
                     RpGeometryGetNumVertices(it->second.clone))
@@ -4215,6 +5128,27 @@ void UpdateEntityPhysics(float deltaTime)
 
             g_entries.erase(it);
         }
+
+        // ------------------------------------------------------------
+        // 新建 rig 的廉价闸门（2026-12-11）—— 放在 dat / 标记色检查**之前**：
+        //   * rig 满了（kMaxRigs）就不必每帧再查一遍 dat、拼日志字符串；
+        //   * 太远的不建：以前按池顺序先到先得，128 个槽位常被远处的人占满，
+        //     走到玩家身边的人反而没有物理；
+        //   * 每帧最多建 maxcreates 个：克隆 + 初始化很贵，300 人一起刷出来时
+        //     以前会在同一帧里全部建完 → 明显卡顿。
+        // ------------------------------------------------------------
+        // 玩家不受这三道闸门限制：人群把 128 个槽位占满时，CJ 也必须有物理
+        const bool candIsPlayer = (candidate.entity != nullptr && candidate.entity == lodPlayer);
+
+        if (!candIsPlayer && static_cast<int>(g_entries.size()) >= kMaxRigs)
+            continue;
+
+        if (!candIsPlayer && createdThisFrame >= g_maxCreatesPerFrame)
+            continue;
+
+        if (!candIsPlayer &&
+            distSqToCam(candidate) > g_createDist * g_createDist)
+            continue;
 
         // dump 与"是否有物理色/是否有 dat"无关：
         // 只要模型在白名单里、且 dumpGeometry=1，就把几何体导出一份，
@@ -4279,7 +5213,7 @@ void UpdateEntityPhysics(float deltaTime)
         // datOnly：只看外部 .dat，忽略模型自带顶点色
         if (g_datOnly)
         {
-            if (!hasDat) continue;
+            if (!hasDat) { g_rejected[atomic] = current; continue; }
         }
         else if (markerCount <= 0 && !hasDat)
         {
@@ -4296,6 +5230,7 @@ void UpdateEntityPhysics(float deltaTime)
                 ModLog(oss.str());
             }
 
+            g_rejected[atomic] = current;
             continue;
         }
 
@@ -4335,6 +5270,7 @@ void UpdateEntityPhysics(float deltaTime)
                     ModLog(oss.str());
                 }
 
+                g_rejected[atomic] = current;
                 continue;
             }
         }
@@ -4352,11 +5288,12 @@ void UpdateEntityPhysics(float deltaTime)
                     << "  -> 把模型名加进 hairphysics.ini 才会启用";
                 ModLog(oss.str());
             }
+            g_rejected[atomic] = current;
             continue;
         }
 
-        if (static_cast<int>(g_entries.size()) >= kMaxRigs)
-            continue;
+        // 失败的尝试也算进每帧预算（克隆本身就是贵的那部分）
+        ++createdThisFrame;
 
         RpGeometry* clone = CreatePrivateClone(current);
 
@@ -4367,6 +5304,7 @@ void UpdateEntityPhysics(float deltaTime)
                 << " verts=" << current->numVertices
                 << " tris=" << current->numTriangles;
             ModLog(oss.str());
+            g_rejected[atomic] = current;   // 30 帧后重扫时再试，而不是每帧刷日志
             continue;
         }
 
@@ -4374,6 +5312,7 @@ void UpdateEntityPhysics(float deltaTime)
             RpAtomicGetGeometry(atomic) != clone)
         {
             RpGeometryDestroy(clone);
+            g_rejected[atomic] = current;
             continue;
         }
 
@@ -4397,6 +5336,7 @@ void UpdateEntityPhysics(float deltaTime)
             std::ostringstream oss;
             oss << "[Entity] init FAILED modelId=" << candidate.modelIndex << " " << report;
             ModLog(oss.str());
+            g_rejected[atomic] = current;
             continue;
         }
 
@@ -4405,6 +5345,11 @@ void UpdateEntityPhysics(float deltaTime)
 
         AddDefaultColliders(entry.rig, nullptr);
         entry.rig.modelId = candidate.modelIndex;
+
+        entry.baseIterations = entry.rig.iterations;
+
+        // 错开降频 rig 的步进帧，避免所有半速 rig 挤在同一帧
+        entry.skipCounter = static_cast<int>((reinterpret_cast<uintptr_t>(atomic) >> 4) & 3);
 
         {
             std::ostringstream oss;
@@ -4422,6 +5367,42 @@ void UpdateEntityPhysics(float deltaTime)
         }
 
         g_entries.emplace(atomic, std::move(entry));
+    }
+
+    // ============================================================
+    // 阶段 B：并行步进。每个任务绑定自己 rig 的碰撞上下文。
+    // 阶段 C：主线程按排队顺序写回（RpGeometryLock 只能在主线程）。
+    // ============================================================
+    if (!g_stepJobs.empty())
+    {
+        const int wantThreads = (g_physThreads == 0)
+            ? std::clamp(static_cast<int>(std::thread::hardware_concurrency()) - 1, 0, 4)
+            : g_physThreads - 1;   // 主线程自己也算一个
+
+        g_stepPool.EnsureThreads(wantThreads);
+
+        const double perfStep0 = PerfMs();
+
+        const std::function<void(int)> stepOne = [](int i)
+        {
+            const StepJob& job = g_stepJobs[static_cast<size_t>(i)];
+
+            WorldCollision_BindContext(job.entry->ctx.get());
+            StepGeometryPhysics(job.entry->rig, job.atomic, job.dt);
+            WorldCollision_BindContext(nullptr);
+        };
+
+        if (wantThreads > 0)
+            g_stepPool.Run(static_cast<int>(g_stepJobs.size()), stepOne);
+        else
+            for (int i = 0; i < static_cast<int>(g_stepJobs.size()); ++i) stepOne(i);
+
+        g_perfStepMs += PerfMs() - perfStep0;
+
+        for (const StepJob& job : g_stepJobs)
+            FinishRigAfterStep(job);
+
+        g_stepJobs.clear();
     }
 
     // ---- [Perf] 每 300 帧汇总一次（全部换算成每帧平均）----
@@ -4447,6 +5428,7 @@ void UpdateEntityPhysics(float deltaTime)
             << " apply=" << (g_perfApplyMs / frames)
             << " rest=" << ((g_perfEntMs - g_perfCollectMs - g_perfStepMs - g_perfApplyMs) / frames)
             << "ms/frame rigs=" << g_entries.size()
+            << " lod(full/reduced/frozen this frame)=" << lodFull << "/" << lodReduced << "/" << lodFrozen
             << " inst=" << g_mapInstances.size()
             << " particles=" << particles;
         ModLog(oss.str());

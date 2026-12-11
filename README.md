@@ -1,4 +1,87 @@
-# AIMOD-GTASA-VertexPhysics
+# AIMOD-GTASA-VertexPhysics — Performance Fork
+
+> **Forked version by Zeneric, made with Claude Code assistance.**
+> Original plugin by [Akiri9223](https://github.com/Akiri9223). All credit for the physics system goes to the original author.
+> Licensed under the original PolyForm Noncommercial 1.0.0 terms (see `LICENSE.txt`).
+
+This fork targets one problem: **heavy FPS loss in crowded scenes (e.g. 300 peds)**. The physics itself is unchanged; the work is about doing less of it, and doing it in parallel.
+
+### What changed
+
+- **Map physics bug fixed:** map objects were re-simulated once *per rig* every frame (up to ~129× per frame). They now update once per frame, which also stops flags from swinging faster as more peds have physics.
+- **Distance / visibility LOD:** full rate near the camera, every 2nd / 4th frame further out, and frozen when off-screen or far away. Only the nearest N rigs run at full rate. The player is always full rate.
+- **Fewer solver iterations for distant rigs.** The farthest ones collide with the ground only.
+- **Multithreaded solver:** collision is gathered on the main thread, the physics steps on worker threads, and results are written back on the main thread. Each rig has its own collision context.
+- **Cheaper collision gathering:** the ped, vehicle and object pools are snapshotted once per frame instead of being walked by every rig. Ped capsule sets are culled by bounding sphere.
+- **Rig creation limits:** rigs aren't created for far-away peds, and at most N are created per frame, so crowds spawning in no longer cause a hitch.
+- **Bug fixes:**
+  - Wrong entity velocities when several rigs ran in one frame.
+  - Ped capsules expiring mid-frame.
+  - The capsule registry wiping itself above 256 peds.
+  - Per-frame heap allocations for every ped.
+  - Possible use of freed memory after peds or vehicles were deleted (candidates are now checked against their pool slot every frame).
+
+### New `vertexphysics.ini` keys
+
+```ini
+lodfull=15          ; m from camera: step every frame
+lodhalf=30          ; step every 2nd frame
+lodfar=50           ; step every 4th frame; beyond this, frozen
+offscreenfreeze=1   ; freeze rigs whose entity is off-screen
+maxfullrigs=24      ; max rigs at full rate (nearest first)
+createdist=50       ; don't create rigs beyond this distance
+maxcreates=2        ; max new rigs per frame
+lodmiditers=6       ; solver iterations at half rate
+lodfariters=4       ; solver iterations at quarter rate
+farcollide=0        ; 1 = full world collision for far rigs
+physthreads=0       ; 0 = auto (up to 4 workers), 1 = single-threaded
+```
+
+Low-end preset: `lodfull=10`, `lodhalf=20`, `lodfar=35`, `maxfullrigs=12`.
+If you see crashes or odd jitter, try `physthreads=1` first.
+Check `vertexphysics.log`: its `[Perf]` lines show per-frame timings and the LOD counts.
+
+Details (Chinese): [docs/VertexPhysics_README.md §13.1](docs/VertexPhysics_README.md).
+
+### Building (any Windows PC)
+
+Requirements:
+- **Visual Studio 2022 or newer** (Community is fine) with the **"Desktop development with C++"** workload. The build uses the x86 (32-bit) tools, which that workload includes.
+- **[plugin-sdk](https://github.com/DK22Pac/plugin-sdk)**: download it as a ZIP and extract it **next to this project**, so the folders look like this:
+  ```
+  <any folder>\
+  ├─ plugin-sdk-master\
+  └─ AIMOD-GTASA-VertexPhysics\     (this repo)
+  ```
+
+Then double-click `build\build_all.bat` (or run it from a terminal). It will:
+1. find Visual Studio automatically (via `vswhere`);
+2. find `plugin-sdk-master` next to the project;
+3. on the first run only, compile the plugin-sdk library into `build\sdk\` (a few minutes);
+4. compile and link `build\VertexPhysics.asi`.
+
+If anything fails, check `build\compile_all.log`. If the SDK or Visual Studio is somewhere else, set the location before running:
+
+```bat
+set PLUGIN_SDK=D:\path\to\plugin-sdk-master
+set VSDIR=C:\Program Files\Microsoft Visual Studio\2022\Community
+build\build_all.bat
+```
+
+If you'd rather use the original build setup with a prebuilt `Plugin.lib`, place it in `<sdk>\output\lib\` and the script will use it instead of compiling the SDK.
+
+### Installing
+
+1. You need **GTA San Andreas 1.0 US** (`gta_sa.exe` v1.0) and an **ASI loader** (e.g. Silent's ASI Loader, or CLEO, which includes one).
+2. Copy `VertexPhysics.asi` into the game folder, or into `modloader\<any folder>\` if you use Modloader.
+3. Run the game once: `vertexphysics.ini` and `vertexphysics.log` are created in the game folder.
+4. Add the model names that should get physics to `vertexphysics.ini`, and add their `.dat` files under `vertexphysics\`. See the original guide below and [docs/VertexPhysics_README.md](docs/VertexPhysics_README.md).
+5. Optionally, tune the performance keys above. When upgrading from the original plugin, your existing `vertexphysics.ini` and `.dat` files keep working; the new keys are optional and have defaults.
+
+---
+
+## Original README
+
 这是什么：GTA SA 1.0 US 的顶点色驱动布料/头发/身体/软体物理 ASI；
 
 依赖：plugin-sdk（默认放在 B:\plugin-sdk-master，需自行修改 build_all.bat 里的 PLUGIN_SDK）、Visual Studio x86 工具链；

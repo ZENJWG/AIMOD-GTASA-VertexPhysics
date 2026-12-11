@@ -8,11 +8,13 @@
 #include "CWeather.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -33,6 +35,10 @@ namespace
         // 2026-11-24 12:5x：以前每条日志都 GetModuleFileNameA + 开/关文件，
         // 换装/建 rig 时几万条日志 → 几万次文件开关，游戏会卡死。
         // 现在只开一次，常驻句柄写入。
+        // 2026-12-11：步进可能在工作线程里跑，日志写入要互斥
+        static std::mutex s_logMutex;
+        std::lock_guard<std::mutex> lock(s_logMutex);
+
         static std::ofstream s_log;
         static bool s_init = false;
         static int s_pendingFlush = 0;
@@ -2976,7 +2982,8 @@ bool InitGeometryPhysics(
 }
 
 
-static int g_stepFrame = 0;
+// 2026-12-11：多线程步进时多个 rig 同时 ++，改成原子（只用于诊断节拍和地图风相位）
+static std::atomic<int> g_stepFrame{ 0 };
 
 void (*g_worldCollideFn)(RwV3d& point, const RwV3d& prev) = nullptr;
 

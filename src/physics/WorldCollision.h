@@ -18,6 +18,30 @@
 struct RwV3d;
 class CEntity;
 
+// ------------------------------------------------------------
+// 每帧调用一次（主线程，任何 Collect 之前）：
+// 给人/车/物件池拍快照（位置、包围半径、本帧速度），并清理过期的胶囊注册。
+// ------------------------------------------------------------
+void WorldCollision_BeginFrame();
+
+// ------------------------------------------------------------
+// 碰撞上下文（2026-12-11：多线程步进）
+//
+// 每个 rig 持有一个上下文；Bind 之后，本线程的 Collect / CollidePoint /
+// LastHit 等全部读写这个上下文。Bind(nullptr) 回到默认上下文。
+//   主线程：Bind(ctx) → Collect → BuildTriangleGrid → Bind(nullptr)
+//   工作线程：Bind(ctx) → StepGeometryPhysics → Bind(nullptr)
+// Collect / Add* / BuildTriangleGrid 只能在主线程调用（会读游戏世界）。
+// ------------------------------------------------------------
+struct WorldCollisionContext;
+
+WorldCollisionContext* WorldCollision_CreateContext();
+void WorldCollision_DestroyContext(WorldCollisionContext* ctx);
+void WorldCollision_BindContext(WorldCollisionContext* ctx);
+
+// 只收地面（远处降频 rig 用：不收人/车/物件/建筑）
+void WorldCollision_CollectGroundOnly(const RwV3d& center);
+
 void WorldCollision_Collect(const RwV3d& center, float radius,
                             CEntity* owner = nullptr,
                             bool includeOwner = false);
